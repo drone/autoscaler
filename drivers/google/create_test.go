@@ -7,8 +7,10 @@ package google
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -483,31 +485,35 @@ func TestCreateReturnsInstanceWhenOperationPollTimesOut(t *testing.T) {
 	}
 }
 
-// TestCreateReturnsInstanceOnGetFailure verifies a failure reading the
-// instance back after a successful insert is also an unconfirmed outcome,
-// not a rejection.
+// TestCreateReturnsInstanceOnGetFailure verifies the same
+// when the operation finished but fetching the instance failed.
 func TestCreateReturnsInstanceOnGetFailure(t *testing.T) {
 	defer gock.Off()
 
-	mockAcceptedInsert()
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
 	gock.New("https://compute.googleapis.com").
 		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
 		Reply(200).
 		BodyString(`{ "status": "DONE" }`)
 	gock.New("https://compute.googleapis.com").
 		Get("/compute/v1/projects/my-project/zones/us-central1-a/instances/agent-807jvfwj").
-		Reply(404)
+		Reply(403).
+		JSON(map[string]interface{}{
+			"error": map[string]interface{}{"code": 403, "message": "forbidden"},
+		})
 
-	p := newCreateTestProvider(t)
+	p := newUnconfirmedInsertTestProvider(t, "us-central1-a")
 
 	instance, err := p.Create(context.Background(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
-
 	var unconfirmed *insertUnconfirmedError
 	if !errors.As(err, &unconfirmed) {
 		t.Fatalf("expected an *insertUnconfirmedError, got %v", err)
 	}
 	if instance == nil || instance.ID != "agent-807jvfwj" {
-		t.Fatalf("expected the accepted instance to be returned, got %+v", instance)
+		t.Fatalf("expected the instance's identity to be returned, got %v", instance)
 	}
 }
 
@@ -580,145 +586,6 @@ func TestCreateReturnsNoInstanceWhenInsertRejected(t *testing.T) {
 	}
 }
 
-func runUnconfirmedInsertCase(t *testing.T, createTimeout time.Duration) (*autoscaler.Instance, error) {
-	t.Helper()
-	p := newCreateTestProvider(t)
-	p.createTimeout = createTimeout
-
-	return p.Create(context.Background(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
-}
-
-func requireUnconfirmed(t *testing.T, instance *autoscaler.Instance, err error) {
-	t.Helper()
-	var unconfirmed *insertUnconfirmedError
-	if !errors.As(err, &unconfirmed) {
-		t.Fatalf("expected an *insertUnconfirmedError, got %v", err)
-	}
-	if instance == nil || instance.ID != "agent-807jvfwj" || instance.Region != "us-central1-a" {
-		t.Fatalf("expected the instance's identity to be returned, got %v", instance)
-	}
-}
-
-// TestCreateInsertTimeoutReturnsInstanceForReaper verifies that a deadline
-// during the Insert request itself, where Google may have accepted the
-// request, hands the instance back for the reaper instead of dropping it.
-// A slow provider is expected to recover and the instance is left for the
-// reaper, so it is logged as a warning, never an error.
-func TestCreateInsertTimeoutReturnsInstanceForReaper(t *testing.T) {
-	defer gock.Off()
-
-	gock.New("https://compute.googleapis.com").
-		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
-		Reply(200).
-		Delay(2 * time.Second).
-		BodyString(`{ "name": "operation-name" }`)
-
-	p := newCreateTestProvider(t)
-	p.createTimeout = 100 * time.Millisecond
-
-	logrusLogger, hook := logrustest.NewNullLogger()
-	ctx := logger.WithContext(context.Background(), logger.Logrus(logrus.NewEntry(logrusLogger)))
-
-	start := time.Now()
-	instance, err := p.Create(ctx, autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
-	requireUnconfirmed(t, instance, err)
-	var warned bool
-	for _, entry := range hook.AllEntries() {
-		if entry.Level == logrus.WarnLevel {
-			warned = true
-		}
-		if entry.Level <= logrus.ErrorLevel {
-			t.Errorf("did not expect an error-level log for a slow response, got %q", entry.Message)
-		}
-	}
-	if !warned {
-		t.Errorf("expected a warning for a slow response, got %v", hook.AllEntries())
-	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Errorf("expected Create to give up near createTimeout (100ms), took %s", elapsed)
-	}
-}
-
-// TestCreateInsertNetworkErrorReturnsInstanceForReaper verifies that an
-// Insert that fails without any answer from Google is treated as possibly
-// accepted.
-func TestCreateInsertNetworkErrorReturnsInstanceForReaper(t *testing.T) {
-	defer gock.Off()
-
-	gock.New("https://compute.googleapis.com").
-		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
-		ReplyError(errors.New("connection reset by peer"))
-
-	instance, err := runUnconfirmedInsertCase(t, time.Minute)
-	requireUnconfirmed(t, instance, err)
-}
-
-// TestCreateInsertTransientErrorsExhaustedReturnsInstanceForReaper verifies
-// that a transient status that survives every retry is treated as possibly
-// accepted.
-func TestCreateInsertTransientErrorsExhaustedReturnsInstanceForReaper(t *testing.T) {
-	defer gock.Off()
-
-	gock.New("https://compute.googleapis.com").
-		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
-		Times(5).
-		Reply(503).
-		JSON(map[string]interface{}{
-			"error": map[string]interface{}{"code": 503, "message": "unavailable"},
-		})
-
-	instance, err := runUnconfirmedInsertCase(t, time.Minute)
-	requireUnconfirmed(t, instance, err)
-}
-
-// TestCreateInsertTransientThenDefinitiveReturnsInstanceForReaper verifies
-// that a definitive rejection on a retry does not hide an earlier attempt
-// whose outcome was unknown: that attempt may have been accepted, and a fresh
-// insert would hit a name conflict if it had created the instance.
-func TestCreateInsertTransientThenDefinitiveReturnsInstanceForReaper(t *testing.T) {
-	for name, status := range map[string]int{"rate limit": 429, "conflict": 409} {
-		t.Run(name, func(t *testing.T) {
-			defer gock.Off()
-
-			gock.New("https://compute.googleapis.com").
-				Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
-				Reply(503).
-				JSON(map[string]interface{}{
-					"error": map[string]interface{}{"code": 503, "message": "unavailable"},
-				})
-			gock.New("https://compute.googleapis.com").
-				Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
-				Reply(status).
-				JSON(map[string]interface{}{
-					"error": map[string]interface{}{"code": status, "message": "rejected"},
-				})
-
-			instance, err := runUnconfirmedInsertCase(t, time.Minute)
-			requireUnconfirmed(t, instance, err)
-		})
-	}
-}
-
-// TestCreateReadBackTimeoutReturnsInstance verifies that a deadline during
-// the follow-up read still hands the instance back for the reaper.
-func TestCreateReadBackTimeoutReturnsInstance(t *testing.T) {
-	defer gock.Off()
-
-	mockAcceptedInsert()
-	gock.New("https://compute.googleapis.com").
-		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
-		Reply(200).
-		BodyString(`{ "status": "DONE" }`)
-	gock.New("https://compute.googleapis.com").
-		Get("/compute/v1/projects/my-project/zones/us-central1-a/instances/agent-807jvfwj").
-		Reply(200).
-		Delay(2 * time.Second).
-		BodyString(`{}`)
-
-	instance, err := runUnconfirmedInsertCase(t, 300*time.Millisecond)
-	requireUnconfirmed(t, instance, err)
-}
-
 // TestCreateSendsNothingWhenContextAlreadyExpired verifies that a ctx that
 // has already ended means no insert was sent, so there is nothing for the
 // reaper to clean up and no instance is returned.
@@ -749,27 +616,6 @@ func TestCreateSendsNothingWhenContextAlreadyExpired(t *testing.T) {
 	}
 	if insert.Done() {
 		t.Errorf("expected no insert request to be sent")
-	}
-}
-
-func TestInsertOutcomeKnown(t *testing.T) {
-	tests := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{"rejection", &googleapi.Error{Code: 400}, true},
-		{"conflict", &googleapi.Error{Code: 409}, true},
-		{"rate limited", &retryAfterError{Err: &googleapi.Error{Code: 429}}, true},
-		{"transient status", &googleapi.Error{Code: 503}, false},
-		{"deadline", context.DeadlineExceeded, false},
-		{"canceled", context.Canceled, false},
-		{"network", errors.New("connection reset by peer"), false},
-	}
-	for _, test := range tests {
-		if got := insertOutcomeKnown(test.err); got != test.want {
-			t.Errorf("%s: want %v, got %v", test.name, test.want, got)
-		}
 	}
 }
 
@@ -808,9 +654,18 @@ func TestCreateWaitsOutRateLimitAsSoleWaiter(t *testing.T) {
 		Reply(200).
 		BodyString(`{ "networkInterfaces": [ { "accessConfigs": [ { "natIP": "1.2.3.4" } ] } ] }`)
 
+	// Registered so that, if Create wrongly moves on to another candidate
+	// instead of retrying us-central1-a, the test fails clearly via
+	// untried.Done() below rather than by accidentally succeeding through
+	// a different zone.
+	untried := gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-b/instances").
+		Reply(200).
+		JSON(map[string]interface{}{"name": "operation-name"})
+
 	v, err := New(
 		WithClient(http.DefaultClient),
-		WithZones("us-central1-a"),
+		WithZones("us-central1-a", "us-central1-b"),
 		WithProject("my-project"),
 		WithUserData("#cloud-init"),
 	)
@@ -820,6 +675,7 @@ func TestCreateWaitsOutRateLimitAsSoleWaiter(t *testing.T) {
 	}
 	p := v.(*provider)
 	p.init.Do(func() {})
+	p.shuffleZones = noShuffle
 
 	instance, err := p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
 	if err != nil {
@@ -827,6 +683,9 @@ func TestCreateWaitsOutRateLimitAsSoleWaiter(t *testing.T) {
 	}
 	if want, got := instance.Region, "us-central1-a"; got != want {
 		t.Errorf("Want instance Region %q, got %q", want, got)
+	}
+	if untried.Done() {
+		t.Errorf("expected us-central1-b never to be attempted")
 	}
 	if p.rateLimitTurnHeld() {
 		t.Errorf("expected the wait claim to be released after succeeding")
@@ -873,9 +732,14 @@ func TestCreateWaitsOutWriteQuotaExceededAsSoleWaiter(t *testing.T) {
 		Reply(200).
 		BodyString(`{ "networkInterfaces": [ { "accessConfigs": [ { "natIP": "1.2.3.4" } ] } ] }`)
 
+	untried := gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-b/instances").
+		Reply(200).
+		JSON(map[string]interface{}{"name": "operation-name"})
+
 	v, err := New(
 		WithClient(http.DefaultClient),
-		WithZones("us-central1-a"),
+		WithZones("us-central1-a", "us-central1-b"),
 		WithProject("my-project"),
 		WithUserData("#cloud-init"),
 	)
@@ -885,6 +749,7 @@ func TestCreateWaitsOutWriteQuotaExceededAsSoleWaiter(t *testing.T) {
 	}
 	p := v.(*provider)
 	p.init.Do(func() {})
+	p.shuffleZones = noShuffle
 
 	instance, err := p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
 	if err != nil {
@@ -893,11 +758,14 @@ func TestCreateWaitsOutWriteQuotaExceededAsSoleWaiter(t *testing.T) {
 	if want, got := instance.Region, "us-central1-a"; got != want {
 		t.Errorf("Want instance Region %q, got %q", want, got)
 	}
+	if untried.Done() {
+		t.Errorf("expected us-central1-b never to be attempted")
+	}
 }
 
 // TestCreateGivesUpWaitingWhenItWouldOutlastTheSearch verifies that the
 // sole waiter doesn't start a wait it can't finish: if the shared backoff
-// window is longer than the caller's deadline has left, it abandons the
+// window is longer than createSearchTimeout has left, it abandons the
 // search immediately with a clear "rate limited" error instead of waiting
 // into an opaque context deadline exceeded.
 func TestCreateGivesUpWaitingWhenItWouldOutlastTheSearch(t *testing.T) {
@@ -930,13 +798,12 @@ func TestCreateGivesUpWaitingWhenItWouldOutlastTheSearch(t *testing.T) {
 	}
 	p := v.(*provider)
 	p.init.Do(func() {})
-	// Far shorter than the (capped) window the 1-hour Retry-After records,
-	// so the wait is judged longer than the call has left.
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
+	// Far shorter than the 1-hour Retry-After above, so the wait is
+	// guaranteed to be judged as longer than the search has left.
+	p.createSearchTimeout = time.Second
 
 	start := time.Now()
-	_, err = p.Create(ctx, autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	_, err = p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
 	elapsed := time.Since(start)
 
 	if err == nil {
@@ -981,16 +848,14 @@ func TestCreateGivesUpWhenRateLimitLeavesTooLittleTime(t *testing.T) {
 	p := v.(*provider)
 	p.init.Do(func() {})
 	p.createTimeout = 600 * time.Millisecond // minAttemptTime: 100ms
+	p.createSearchTimeout = 600 * time.Millisecond
 	p.rateLimit.minWindow = time.Millisecond
-	// Fits the caller's deadline (550ms < 600ms) but leaves only ~50ms, less
-	// than minAttemptTime.
+	// Fits the search (550ms < 600ms) but leaves only ~50ms, less than
+	// minAttemptTime.
 	p.recordRateLimit(testZone, 550*time.Millisecond)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
-	defer cancel()
-
 	start := time.Now()
-	_, err = p.Create(ctx, autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	_, err = p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
 	elapsed := time.Since(start)
 
 	if err == nil || !strings.Contains(err.Error(), "rate limited") {
@@ -1126,6 +991,14 @@ func TestCreateDoesNotGiveUpAfterManyPacedRateLimitHits(t *testing.T) {
 func TestCreateSkipsEntirelyWhenAlreadyRateLimited(t *testing.T) {
 	defer gock.Off()
 
+	// Registered so that, if Create wrongly proceeds without waiting out
+	// the pre-existing window at all, the test fails clearly via
+	// untried.Done() below rather than by accidentally succeeding early.
+	untried := gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Reply(200).
+		JSON(map[string]interface{}{"name": "operation-name"})
+
 	v, err := New(
 		WithClient(http.DefaultClient),
 		WithZones("us-central1-a"),
@@ -1138,13 +1011,11 @@ func TestCreateSkipsEntirelyWhenAlreadyRateLimited(t *testing.T) {
 	}
 	p := v.(*provider)
 	p.init.Do(func() {})
+	p.createSearchTimeout = 10 * time.Millisecond
 	p.recordRateLimit(testZone, time.Hour)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
-
 	start := time.Now()
-	_, err = p.Create(ctx, autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	_, err = p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
 	elapsed := time.Since(start)
 
 	if err == nil {
@@ -1152,6 +1023,9 @@ func TestCreateSkipsEntirelyWhenAlreadyRateLimited(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "rate limited") {
 		t.Errorf("expected a rate-limited error, got: %v", err)
+	}
+	if untried.Done() {
+		t.Errorf("expected no Insert call at all - the pre-existing window already outlasts the search")
 	}
 	if elapsed > 500*time.Millisecond {
 		t.Errorf("expected an immediate return since the wait is judged unwinnable up front, took %s", elapsed)
@@ -1207,50 +1081,1547 @@ func TestCreateWaitsItsTurnWhenAlreadyRateLimitedAtStart(t *testing.T) {
 
 // TestCreateReturnsInstanceWhenRateLimitedPollOutlastsDeadline verifies that
 // when an accepted Insert's operation poll stays rate limited until ctx ends,
-// Create neither re-inserts the name nor drops the VM: it returns the
-// instance's identity with the error, so the reaper can destroy it.
+// Create neither re-inserts the name nor drops the VM: it stops and returns
+// the instance's identity with the error, so the reaper can destroy it.
 func TestCreateReturnsInstanceWhenRateLimitedPollOutlastsDeadline(t *testing.T) {
 	defer gock.Off()
 
-	mockAcceptedInsert()
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Times(1).
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
 
-	// A second Insert for the same name must never be made.
-	reinsert := gock.New("https://compute.googleapis.com").
+	// No second Insert for the name, in this zone or the next.
+	reinsertA := gock.New("https://compute.googleapis.com").
 		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
 		Reply(409).
-		JSON(map[string]interface{}{
-			"error": map[string]interface{}{
-				"code":    409,
-				"message": "The resource already exists",
-				"errors":  []map[string]interface{}{{"reason": "alreadyExists"}},
-			},
-		})
+		JSON(alreadyExistsResponse("us-central1-a", "agent-807jvfwj"))
+	reinsertB := gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-b/instances").
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+
+	rateLimitedPollMock("us-central1-a")
+
+	// Cleanup belongs to the reaper, not Create.
+	del := gock.New("https://compute.googleapis.com").
+		Delete("/compute/v1/projects/my-project/zones/us-central1-a/instances/agent-807jvfwj").
+		Reply(200).
+		BodyString(`{ "name": "delete-operation-name" }`)
+
+	p := newUnconfirmedInsertTestProvider(t, "us-central1-a", "us-central1-b")
+	p.shuffleZones = noShuffle
+	p.rateLimit.minWindow = time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	instance, err := p.Create(ctx, autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	var unconfirmed *insertUnconfirmedError
+	if !errors.As(err, &unconfirmed) {
+		t.Fatalf("expected an *insertUnconfirmedError, got %v", err)
+	}
+	if instance == nil {
+		t.Fatalf("expected Create to return the instance's identity alongside the error")
+	}
+	if want, got := instance.ID, "agent-807jvfwj"; got != want {
+		t.Errorf("Want instance ID %q, got %q", want, got)
+	}
+	if want, got := instance.Region, "us-central1-a"; got != want {
+		t.Errorf("Want instance Region %q, got %q", want, got)
+	}
+	if reinsertA.Done() || reinsertB.Done() {
+		t.Errorf("expected the accepted Insert not to be re-issued in any zone")
+	}
+	if del.Done() {
+		t.Errorf("did not expect Create to delete the instance itself")
+	}
+}
+
+// TestCreateLogsOperationErrorCode verifies that when a zone operation fails
+// with a structured Code (e.g. QUOTA_EXCEEDED), that code is still visible
+// in the log even though operationError.Error() only renders Message.
+func TestCreateLogsOperationErrorCode(t *testing.T) {
+	defer gock.Off()
+
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		JSON(insertInstanceMock).
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
 
 	gock.New("https://compute.googleapis.com").
 		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
+		Reply(200).
+		JSON(map[string]interface{}{
+			"status": "DONE",
+			"error": map[string]interface{}{
+				"errors": []map[string]interface{}{
+					{
+						"code":    "QUOTA_EXCEEDED",
+						"message": "Quota 'CPUS' exceeded. Limit: 24.0 in region us-central1.",
+					},
+				},
+			},
+		})
+
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+
+	logrusLogger, hook := logrustest.NewNullLogger()
+	ctx := logger.WithContext(context.TODO(), logger.Logrus(logrus.NewEntry(logrusLogger)))
+
+	_, err = p.Create(ctx, autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err == nil {
+		t.Fatalf("expected an error from the failed operation")
+	}
+
+	var found *logrus.Entry
+	for _, entry := range hook.AllEntries() {
+		if _, ok := entry.Data["code"]; ok {
+			found = entry
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("expected the structured operation error code in a log entry, got entries: %v", hook.AllEntries())
+	}
+	if got, want := found.Data["code"], "QUOTA_EXCEEDED"; got != want {
+		t.Errorf("Want log field code %q, got %q", want, got)
+	}
+	if got, want := found.Data["image"], "ubuntu-os-cloud/global/images/ubuntu-2004-focal-v20220712"; got != want {
+		t.Errorf("Want log field image %q, got %q", want, got)
+	}
+	if got, want := found.Data["diskType"], "pd-standard"; got != want {
+		t.Errorf("Want log field diskType %q, got %q", want, got)
+	}
+	if got, want := found.Data["name"], "agent-807jVFwj"; got != want {
+		t.Errorf("Want log field name %q, got %q", want, got)
+	}
+	if found.Level != logrus.ErrorLevel {
+		t.Errorf("expected an unrecognized operation error to log at Error level, got %s", found.Level)
+	}
+}
+
+func stockoutResponse() map[string]interface{} {
+	return map[string]interface{}{
+		"error": map[string]interface{}{
+			"code": 400,
+			"errors": []map[string]interface{}{
+				{"reason": "ZONE_RESOURCE_POOL_EXHAUSTED"},
+			},
+			"message": "The zone does not have enough resources available",
+		},
+	}
+}
+
+func TestCreateWithZoneFallback(t *testing.T) {
+	defer gock.Off()
+
+	// us-central1-a never has capacity...
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Persist().
+		Reply(400).
+		JSON(stockoutResponse())
+
+	// ...but us-central1-b always succeeds, with the same (preferred) machine type.
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-b/instances").
+		Persist().
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-b/operations/operation-name").
+		Persist().
+		Reply(200).
+		BodyString(`{ "status": "DONE" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-b/instances/agent-807jvfwj").
+		Persist().
+		Reply(200).
+		BodyString(`{ "networkInterfaces": [ { "accessConfigs": [ { "natIP": "1.2.3.4" } ] } ] }`)
+
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a", "us-central1-b"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+		WithMachineType("n1-standard-1"),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+
+	instance, err := p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err != nil {
+		t.Fatalf("expected zone fallback with the same machine type to succeed, got error: %v", err)
+	}
+	if want, got := instance.Region, "us-central1-b"; got != want {
+		t.Errorf("Want instance Region %q, got %q", want, got)
+	}
+	if want, got := instance.Size, "n1-standard-1"; got != want {
+		t.Errorf("Want instance Size %q, got %q", want, got)
+	}
+}
+
+// TestCreateWaitsForFailedOperationBeforeNextZone covers the async stockout
+// shape seen in production: the zone's insert operation reports its error
+// while still RUNNING, and only reaches DONE once the instance is torn down
+// and its name released. Create must wait for DONE before trying the next
+// zone, so that zone's insert goes through first time - no 409 mock is
+// registered, so an early retry would fail the test.
+func TestCreateWaitsForFailedOperationBeforeNextZone(t *testing.T) {
+	defer gock.Off()
+
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Reply(200).
+		BodyString(`{ "name": "operation-a" }`)
+
+	stockout := map[string]interface{}{
+		"errors": []map[string]interface{}{
+			{
+				"code":    "ZONE_RESOURCE_POOL_EXHAUSTED",
+				"message": "The zone does not have enough resources available",
+			},
+		},
+	}
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-a").
+		Reply(200).
+		JSON(map[string]interface{}{"status": "RUNNING", "error": stockout})
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-a").
+		Reply(200).
+		JSON(map[string]interface{}{"status": "DONE", "error": stockout})
+
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-b/instances").
+		Reply(200).
+		BodyString(`{ "name": "operation-b" }`)
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-b/operations/operation-b").
+		Reply(200).
+		BodyString(`{ "status": "DONE" }`)
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-b/instances/agent-807jvfwj").
+		Reply(200).
+		BodyString(`{ "networkInterfaces": [ { "accessConfigs": [ { "natIP": "1.2.3.4" } ] } ] }`)
+
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a", "us-central1-b"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+		WithMachineType("n1-standard-1"),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+	p.shuffleZones = noShuffle
+
+	instance, err := p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err != nil {
+		t.Fatalf("expected the next zone to succeed after the stockout, got error: %v", err)
+	}
+	if want, got := instance.Region, "us-central1-b"; got != want {
+		t.Errorf("Want instance Region %q, got %q", want, got)
+	}
+	if pending := len(gock.Pending()); pending != 0 {
+		t.Errorf("Expected every mock to be consumed, %d still pending", pending)
+	}
+}
+
+func alreadyExistsResponse(zone, name string) map[string]interface{} {
+	return map[string]interface{}{
+		"error": map[string]interface{}{
+			"code": 409,
+			"errors": []map[string]interface{}{
+				{"reason": "alreadyExists"},
+			},
+			"message": fmt.Sprintf("The resource 'projects/my-project/zones/%s/instances/%s' already exists", zone, name),
+		},
+	}
+}
+
+// noShuffle is a p.shuffleZones override for tests that need a
+// deterministic zone visiting order instead of the real random one.
+func noShuffle(zones []string) []string {
+	return zones
+}
+
+// TestCreateLogsUnrecognizedInsertFailureAtError verifies that an Insert
+// failure not matching any known-recoverable cause (stockout, family
+// quota, rate limit, name conflict) - e.g. a permanent misconfiguration
+// like a missing permission - is logged at Error, not Warn, even though
+// only this one (zone, size) candidate fails.
+func TestCreateLogsUnrecognizedInsertFailureAtError(t *testing.T) {
+	defer gock.Off()
+
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Reply(403).
+		JSON(map[string]interface{}{
+			"error": map[string]interface{}{
+				"code": 403,
+				"errors": []map[string]interface{}{
+					{"reason": "forbidden"},
+				},
+				"message": "Required 'compute.images.useReadOnly' permission",
+			},
+		})
+
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+
+	logrusLogger, hook := logrustest.NewNullLogger()
+	ctx := logger.WithContext(context.TODO(), logger.Logrus(logrus.NewEntry(logrusLogger)))
+
+	_, err = p.Create(ctx, autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err == nil {
+		t.Fatalf("expected an error from the failed insert")
+	}
+
+	var found *logrus.Entry
+	for _, entry := range hook.AllEntries() {
+		if entry.Message == "instance insert failed" {
+			found = entry
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("expected an \"instance insert failed\" log entry, got entries: %v", hook.AllEntries())
+	}
+	if found.Level != logrus.ErrorLevel {
+		t.Errorf("expected an unrecognized insert failure to log at Error level, got %s", found.Level)
+	}
+	if zone, _ := found.Data["zone"].(string); zone != "us-central1-a" {
+		t.Errorf("expected the zone field to be %q, got %q", "us-central1-a", zone)
+	}
+}
+
+// resourceAlreadyExistsOperationResponse simulates the async shape Compute
+// can also use to report a name conflict - discovered via the zone-operation
+// poll, the same channel a stockout is, rather than a synchronous 409 from
+// Insert itself. See isNameConflictError.
+func resourceAlreadyExistsOperationResponse(message string) map[string]interface{} {
+	return map[string]interface{}{
+		"status": "DONE",
+		"error": map[string]interface{}{
+			"errors": []map[string]interface{}{
+				{
+					"code":    "RESOURCE_ALREADY_EXISTS",
+					"message": message,
+				},
+			},
+		},
+	}
+}
+
+// TestCreateAbandonsSearchOnNameConflictWithNoPrecursor verifies that a name
+// conflict with no preceding stockout or rate limit abandons the entire
+// search immediately - no retry, no sweeping to another zone or machine
+// type - since there's nothing to suggest it's a transient reservation
+// rather than a real, permanent conflict (e.g. a different in-flight
+// attempt for the same server that already succeeded).
+func TestCreateAbandonsSearchOnNameConflictWithNoPrecursor(t *testing.T) {
+	defer gock.Off()
+
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Reply(409).
+		JSON(alreadyExistsResponse("us-central1-a", "agent-807jvfwj"))
+
+	// Registered so that, if Create wrongly retries or sweeps instead of
+	// abandoning the search, the test fails clearly via untried.Done()
+	// below.
+	untried := gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-b/instances").
+		Reply(200).
+		JSON(map[string]interface{}{"name": "operation-name"})
+
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a", "us-central1-b"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+		WithMachineType("n1-standard-1"),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+	p.shuffleZones = noShuffle
+
+	_, err = p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err == nil {
+		t.Fatalf("expected Create to abandon the search and return an error")
+	}
+	if untried.Done() {
+		t.Errorf("expected no other zone/machine-type to be attempted")
+	}
+}
+
+// TestCreateAbandonsSearchOnAsyncNameConflictWithNoPrecursor is the same as
+// TestCreateAbandonsSearchOnNameConflictWithNoPrecursor but for the async
+// RESOURCE_ALREADY_EXISTS operation-error shape (discovered via the
+// zone-operation poll) rather than the synchronous 409.
+func TestCreateAbandonsSearchOnAsyncNameConflictWithNoPrecursor(t *testing.T) {
+	defer gock.Off()
+
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
+		Reply(200).
+		JSON(resourceAlreadyExistsOperationResponse("The resource 'projects/my-project/zones/us-central1-a/instances/agent-807jvfwj' already exists"))
+
+	untried := gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-b/instances").
+		Reply(200).
+		JSON(map[string]interface{}{"name": "operation-name"})
+
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a", "us-central1-b"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+		WithMachineType("n1-standard-1"),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+	p.shuffleZones = noShuffle
+
+	_, err = p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err == nil {
+		t.Fatalf("expected Create to abandon the search and return an error")
+	}
+	if untried.Done() {
+		t.Errorf("expected no other zone/machine-type to be attempted")
+	}
+}
+
+func TestCreateWithMachineTypeFallback(t *testing.T) {
+	defer gock.Off()
+
+	insertInstanceMockAlt4 := *insertInstanceMock
+	insertInstanceMockAlt4.MachineType = "projects/my-project/zones/us-central1-a/machineTypes/n1-standard-4"
+
+	// Primary machine type stockouts on insert in the only configured zone.
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		JSON(&insertInstanceMockAlt4).
+		Reply(400).
+		JSON(stockoutResponse())
+
+	// Fallback machine type succeeds.
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		JSON(insertInstanceMock).
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
+		Reply(200).
+		BodyString(`{ "status": "DONE" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/instances/agent-807jvfwj").
+		Reply(200).
+		BodyString(`{ "networkInterfaces": [ { "accessConfigs": [ { "natIP": "1.2.3.4" } ] } ] }`)
+
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+		WithMachineType("n1-standard-4"),
+		WithMachineTypeAlt([]string{"n1-standard-1"}),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+
+	instance, err := p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err != nil {
+		t.Fatalf("expected fallback to succeed, got error: %v", err)
+	}
+
+	if want, got := instance.Size, "n1-standard-1"; got != want {
+		t.Errorf("Want instance Size %q, got %q", want, got)
+	}
+}
+
+// TestCreateUsesDiskTypeAltForFallbackMachineType verifies that when
+// falling back to an alt machine type, the paired alt disk type (not the
+// primary disk type) is used on the boot disk.
+func TestCreateUsesDiskTypeAltForFallbackMachineType(t *testing.T) {
+	defer gock.Off()
+
+	insertInstanceMockAlt4 := *insertInstanceMock
+	insertInstanceMockAlt4.MachineType = "projects/my-project/zones/us-central1-a/machineTypes/n1-standard-4"
+
+	// Primary machine type stockouts on insert in the only configured zone.
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		JSON(&insertInstanceMockAlt4).
+		Reply(400).
+		JSON(stockoutResponse())
+
+	// Fallback machine type succeeds, using the paired alt disk type.
+	insertInstanceMockDiskAlt := *insertInstanceMock
+	insertInstanceMockDiskAlt.Disks = []*compute.AttachedDisk{
+		{
+			Type:       "PERSISTENT",
+			Boot:       true,
+			Mode:       "READ_WRITE",
+			AutoDelete: true,
+			DeviceName: "agent-807jvfwj",
+			InitializeParams: &compute.AttachedDiskInitializeParams{
+				SourceImage: "https://www.googleapis.com/compute/v1/projects/ubuntu-os-cloud/global/images/ubuntu-2004-focal-v20220712",
+				DiskType:    "projects/my-project/zones/us-central1-a/diskTypes/pd-balanced",
+				DiskSizeGb:  50,
+			},
+		},
+	}
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		JSON(&insertInstanceMockDiskAlt).
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
+		Reply(200).
+		BodyString(`{ "status": "DONE" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/instances/agent-807jvfwj").
+		Reply(200).
+		BodyString(`{ "networkInterfaces": [ { "accessConfigs": [ { "natIP": "1.2.3.4" } ] } ] }`)
+
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+		WithMachineType("n1-standard-4"),
+		WithMachineTypeAlt([]string{"n1-standard-1"}),
+		WithDiskTypeAlt([]string{"pd-balanced"}),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+
+	instance, err := p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err != nil {
+		t.Fatalf("expected fallback to succeed, got error: %v", err)
+	}
+	if want, got := instance.Size, "n1-standard-1"; got != want {
+		t.Errorf("Want instance Size %q, got %q", want, got)
+	}
+	if !gock.IsDone() {
+		t.Errorf("expected the fallback insert to have used pd-balanced, not pd-standard")
+	}
+}
+
+// familyQuotaOperationResponse simulates Google's async CPUS_PER_VM_FAMILY
+// quota-exhaustion shape, discovered via the zone-operation poll. See
+// isFamilyQuotaError.
+func familyQuotaOperationResponse(message string) map[string]interface{} {
+	return map[string]interface{}{
+		"status": "DONE",
+		"error": map[string]interface{}{
+			"errors": []map[string]interface{}{
+				{
+					"code":    "QUOTA_EXCEEDED",
+					"message": message,
+				},
+			},
+		},
+	}
+}
+
+// TestCreateSkipsRemainingZonesInRegionAfterFamilyQuota verifies that once
+// a zone hits CPUS_PER_VM_FAMILY quota exhaustion, tryAllZones skips every
+// remaining zone in that same region for this machine type - the quota is
+// regional, not zonal, so retrying elsewhere in the region can't help -
+// while still trying a zone in a different region normally.
+func TestCreateSkipsRemainingZonesInRegionAfterFamilyQuota(t *testing.T) {
+	defer gock.Off()
+
+	// us-central1-a hits the family's regional CPU quota.
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
+		Reply(200).
+		JSON(familyQuotaOperationResponse("Quota 'CPUS_PER_VM_FAMILY' exceeded. Limit: 1500.0 in region us-central1."))
+
+	// Registered so that, if Create wrongly attempts another zone in the
+	// same region, the test fails clearly via untried.Done() below.
+	untried := gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-b/instances").
+		Reply(200).
+		JSON(map[string]interface{}{"name": "operation-name"})
+
+	// A zone in a different region is unaffected and should still be tried.
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-east1-b/instances").
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-east1-b/operations/operation-name").
+		Reply(200).
+		BodyString(`{ "status": "DONE" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-east1-b/instances/agent-807jvfwj").
+		Reply(200).
+		BodyString(`{ "networkInterfaces": [ { "accessConfigs": [ { "natIP": "1.2.3.4" } ] } ] }`)
+
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a", "us-central1-b", "us-east1-b"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+		WithMachineType("n1-standard-1"),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+	p.shuffleZones = noShuffle
+
+	instance, err := p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err != nil {
+		t.Fatalf("expected fallback to a different region to succeed, got error: %v", err)
+	}
+	if want, got := instance.Region, "us-east1-b"; got != want {
+		t.Errorf("Want instance Region %q, got %q", want, got)
+	}
+	if untried.Done() {
+		t.Errorf("expected us-central1-b to be skipped, not attempted")
+	}
+}
+
+// TestCreateSkipsZoneInStockoutCooldown verifies that a (zone, size) still
+// cooling down from an earlier stockout is skipped entirely - no Insert
+// call at all - while a different zone is tried normally.
+func TestCreateSkipsZoneInStockoutCooldown(t *testing.T) {
+	defer gock.Off()
+
+	// Registered so that, if Create wrongly attempts the cooling-down
+	// zone, the test fails clearly via untried.Done() below.
+	untried := gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Reply(200).
+		JSON(map[string]interface{}{"name": "operation-name"})
+
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-b/instances").
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-b/operations/operation-name").
+		Reply(200).
+		BodyString(`{ "status": "DONE" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-b/instances/agent-807jvfwj").
+		Reply(200).
+		BodyString(`{ "networkInterfaces": [ { "accessConfigs": [ { "natIP": "1.2.3.4" } ] } ] }`)
+
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a", "us-central1-b"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+		WithMachineType("n1-standard-1"),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+	p.shuffleZones = noShuffle
+	p.stockouts.record(zoneSize{zone: "us-central1-a", size: "n1-standard-1"}, time.Minute)
+
+	instance, err := p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err != nil {
+		t.Fatalf("expected fallback to the uncooled zone to succeed, got error: %v", err)
+	}
+	if want, got := instance.Region, "us-central1-b"; got != want {
+		t.Errorf("Want instance Region %q, got %q", want, got)
+	}
+	if untried.Done() {
+		t.Errorf("expected us-central1-a to be skipped, not attempted")
+	}
+}
+
+// TestCreateRecordsStockoutForLaterCalls verifies that a stockout observed
+// on one Create call is recorded so a later Create call against the same
+// provider skips that (zone, size) too, instead of independently
+// rediscovering the same stockout via a real Insert call.
+func TestCreateRecordsStockoutForLaterCalls(t *testing.T) {
+	defer gock.Off()
+
+	// First call: us-central1-a stockouts, us-central1-b succeeds.
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Reply(400).
+		JSON(stockoutResponse())
+
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-b/instances").
+		Times(2).
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-b/operations/operation-name").
+		Times(2).
+		Reply(200).
+		BodyString(`{ "status": "DONE" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-b/instances/agent-807jvfwj").
+		Times(2).
+		Reply(200).
+		BodyString(`{ "networkInterfaces": [ { "accessConfigs": [ { "natIP": "1.2.3.4" } ] } ] }`)
+
+	// Registered so that, if the second call wrongly re-attempts
+	// us-central1-a instead of skipping it, the test fails clearly via
+	// untried.Done() below.
+	untried := gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Reply(200).
+		JSON(map[string]interface{}{"name": "operation-name"})
+
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a", "us-central1-b"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+		WithMachineType("n1-standard-1"),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+	p.shuffleZones = noShuffle
+
+	if _, err := p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"}); err != nil {
+		t.Fatalf("expected the first call's fallback to succeed, got error: %v", err)
+	}
+
+	instance, err := p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err != nil {
+		t.Fatalf("expected the second call to skip the recorded stockout and succeed, got error: %v", err)
+	}
+	if want, got := instance.Region, "us-central1-b"; got != want {
+		t.Errorf("Want instance Region %q, got %q", want, got)
+	}
+	if untried.Done() {
+		t.Errorf("expected us-central1-a to still be in cooldown on the second call, not attempted")
+	}
+}
+
+// TestCreateWhenEveryZoneIsInStockoutCooldown verifies the all-skipped case
+// - every configured zone already cooling down from a stockout - returns a
+// distinct, descriptive error instead of making any Insert call at all.
+func TestCreateWhenEveryZoneIsInStockoutCooldown(t *testing.T) {
+	defer gock.Off()
+
+	// Registered so that, if tryAllZones wrongly attempts a zone that's
+	// in cooldown, the test fails clearly via untried.Done() below,
+	// rather than relying on an unmocked HTTP call to fail some other way.
+	untriedA := gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Reply(200).
+		JSON(map[string]interface{}{"name": "operation-name"})
+	untriedB := gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-b/instances").
+		Reply(200).
+		JSON(map[string]interface{}{"name": "operation-name"})
+
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a", "us-central1-b"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+		WithMachineType("n1-standard-1"),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+	p.shuffleZones = noShuffle
+	p.stockouts.record(zoneSize{zone: "us-central1-a", size: "n1-standard-1"}, time.Minute)
+	p.stockouts.record(zoneSize{zone: "us-central1-b", size: "n1-standard-1"}, time.Minute)
+
+	_, err = p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err == nil {
+		t.Fatalf("expected an error when every zone is in stockout cooldown")
+	}
+	if !strings.Contains(err.Error(), "cooling down") {
+		t.Errorf("expected a cooldown-specific error, got %q", err.Error())
+	}
+	if untriedA.Done() || untriedB.Done() {
+		t.Errorf("expected no Insert calls when every zone is in cooldown")
+	}
+}
+
+// TestCreatePreservesRealErrorWhenSomeZonesAreInCooldown verifies the
+// cooldown skip never overwrites tryAllZones's err variable, so a real,
+// more informative error from an attempted zone isn't discarded in favor
+// of a generic "skipping" message.
+func TestCreatePreservesRealErrorWhenSomeZonesAreInCooldown(t *testing.T) {
+	defer gock.Off()
+
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-b/instances").
+		Reply(403).
+		JSON(map[string]interface{}{
+			"error": map[string]interface{}{
+				"code":    403,
+				"message": "a distinctive permission error for us-central1-b",
+			},
+		})
+
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a", "us-central1-b"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+		WithMachineType("n1-standard-1"),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+	p.shuffleZones = noShuffle
+	p.stockouts.record(zoneSize{zone: "us-central1-a", size: "n1-standard-1"}, time.Minute)
+
+	_, err = p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err == nil {
+		t.Fatalf("expected an error, both zones ultimately fail")
+	}
+	if !strings.Contains(err.Error(), "us-central1-b") {
+		t.Errorf("expected the real error from us-central1-b to surface, got %q", err.Error())
+	}
+	if strings.Contains(err.Error(), "cooling down") || strings.Contains(err.Error(), "skipping") {
+		t.Errorf("expected the real error, not a cooldown/skipping message, got %q", err.Error())
+	}
+}
+
+func TestCreateWithAllMachineTypesExhausted(t *testing.T) {
+	defer gock.Off()
+
+	stockoutReply := func() {
+		gock.New("https://compute.googleapis.com").
+			Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+			Reply(400).
+			JSON(stockoutResponse())
+	}
+	stockoutReply()
+	stockoutReply()
+
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+		WithMachineType("n1-standard-4"),
+		WithMachineTypeAlt([]string{"n1-standard-1"}),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+
+	_, err = p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err == nil {
+		t.Fatalf("expected error when all machine types are exhausted")
+	}
+}
+
+func TestCreateFallsBackOnAnyError(t *testing.T) {
+	defer gock.Off()
+
+	insertInstanceMockAlt4 := *insertInstanceMock
+	insertInstanceMockAlt4.MachineType = "projects/my-project/zones/us-central1-a/machineTypes/n1-standard-4"
+
+	// Primary machine type fails for a reason unrelated to capacity.
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		JSON(&insertInstanceMockAlt4).
+		Reply(403).
+		JSON(map[string]interface{}{
+			"error": map[string]interface{}{
+				"code":    403,
+				"message": "insufficient permissions",
+			},
+		})
+
+	// Fallback machine type succeeds.
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		JSON(insertInstanceMock).
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
+		Reply(200).
+		BodyString(`{ "status": "DONE" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/instances/agent-807jvfwj").
+		Reply(200).
+		BodyString(`{ "networkInterfaces": [ { "accessConfigs": [ { "natIP": "1.2.3.4" } ] } ] }`)
+
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+		WithMachineType("n1-standard-4"),
+		WithMachineTypeAlt([]string{"n1-standard-1"}),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+
+	instance, err := p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err != nil {
+		t.Fatalf("expected fallback to be attempted despite a non-stockout error, got error: %v", err)
+	}
+	if want, got := instance.Size, "n1-standard-1"; got != want {
+		t.Errorf("Want instance Size %q, got %q", want, got)
+	}
+}
+
+func TestShuffledZones(t *testing.T) {
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a", "us-central1-b", "us-central1-c"),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+
+	got := p.shuffledZones()
+	want := []string{"us-central1-a", "us-central1-b", "us-central1-c"}
+	if len(got) != len(want) {
+		t.Fatalf("Want %d zones, got %d", len(want), len(got))
+	}
+	for _, zone := range want {
+		if !contains(got, zone) {
+			t.Errorf("Want %v to contain %q", got, zone)
+		}
+	}
+}
+
+func contains(list []string, item string) bool {
+	for _, v := range list {
+		if v == item {
+			return true
+		}
+	}
+	return false
+}
+
+// TestCreateWithNoZonesConfigured guards against a provider with no zones
+// configured (e.g. constructed without New's defaults) returning a nil
+// error, which would otherwise surface as an unhelpful "%!w(<nil>)".
+func TestCreateWithNoZonesConfigured(t *testing.T) {
+	v, err := New(WithClient(http.DefaultClient))
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.zones = nil
+
+	_, err = p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err == nil {
+		t.Fatalf("expected an error when no zones are configured")
+	}
+	if strings.Contains(err.Error(), "<nil>") {
+		t.Errorf("expected a descriptive error, got %q", err.Error())
+	}
+}
+
+// TestCreateConcurrentCallsShareRateLimitAndCooldowns exercises the shape
+// production actually runs in and no other test here covers: engine's
+// allocator starts one goroutine per pending server, all calling Create on
+// a single shared provider, so the rate-limit window, the turn semaphore
+// and the cooldown maps are all touched concurrently rather than from one
+// goroutine at a time.
+//
+// Every mock is Persist()ed and keyed only by zone, never by call order, so
+// the assertions don't depend on which goroutine reaches the backend first
+// - the one thing that genuinely isn't deterministic here. The pre-recorded
+// window (rather than a 429 from the backend) is what forces every call
+// through waitForRateLimitTurn, so the turn is contended by all of them at
+// once.
+//
+// Worth running under -race, which is where a regression in the shared
+// state would actually surface.
+func TestCreateConcurrentCallsShareRateLimitAndCooldowns(t *testing.T) {
+	defer gock.Off()
+
+	// us-central1-a never has capacity, so every goroutine that reaches it
+	// records the same stockout cooldown concurrently.
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Persist().
+		Reply(400).
+		JSON(stockoutResponse())
+
+	// ...us-central1-b always does, so every call has a way to succeed.
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-b/instances").
+		Persist().
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-b/operations/operation-name").
+		Persist().
+		Reply(200).
+		BodyString(`{ "status": "DONE" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-b/instances/agent-\\d+").
+		Persist().
+		Reply(200).
+		BodyString(`{ "networkInterfaces": [ { "accessConfigs": [ { "natIP": "1.2.3.4" } ] } ] }`)
+
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a", "us-central1-b"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+		WithMachineType("n1-standard-1"),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+	p.shuffleZones = noShuffle
+
+	// Starts every goroutine out rate limited, so they all queue for the
+	// turn rather than racing straight to the backend.
+	p.recordRateLimit(testZone, 150*time.Millisecond)
+
+	const callers = 8
+	type result struct {
+		instance *autoscaler.Instance
+		err      error
+	}
+	results := make([]result, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			instance, err := p.Create(context.TODO(), autoscaler.InstanceCreateOpts{
+				Name: fmt.Sprintf("agent-%d", i),
+			})
+			results[i] = result{instance, err}
+		}(i)
+	}
+
+	finished := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("expected all %d concurrent Create calls to finish, they appear deadlocked on the shared rate-limit turn", callers)
+	}
+
+	for i, got := range results {
+		switch {
+		case got.err != nil:
+			t.Errorf("caller %d: expected to fall back to us-central1-b and succeed, got error: %v", i, got.err)
+		case got.instance == nil:
+			t.Errorf("caller %d: returned no instance and no error", i)
+		case got.instance.Region != "us-central1-b":
+			t.Errorf("caller %d: Want instance Region %q, got %q", i, "us-central1-b", got.instance.Region)
+		}
+	}
+	if p.rateLimitTurnHeld() {
+		t.Errorf("expected the turn to be released once every caller finished")
+	}
+	if _, cooling := p.stockouts.remaining(zoneSize{"us-central1-a", "n1-standard-1"}); !cooling {
+		t.Errorf("expected the stockout in us-central1-a to be recorded for later calls")
+	}
+}
+
+// TestCreateRespectsSearchTimeout verifies that Create gives up once
+// createSearchTimeout elapses instead of exhausting every zone/machine-type
+// combination, each with its own retry budget, against a persistently
+// failing backend.
+func TestCreateRespectsSearchTimeout(t *testing.T) {
+	defer gock.Off()
+
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Persist().
+		Reply(503).
+		JSON(map[string]interface{}{
+			"error": map[string]interface{}{
+				"code":    503,
+				"message": "Service Unavailable",
+			},
+		})
+
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones("us-central1-a"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+		WithMachineType("n1-standard-4"),
+		WithMachineTypeAlt([]string{"n1-standard-2", "n1-standard-1"}),
+	)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+	p.createSearchTimeout = 50 * time.Millisecond
+
+	start := time.Now()
+	_, err = p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatalf("expected an error once the search timeout elapses")
+	}
+	// generous upper bound: well under what exhausting 3 machine types'
+	// full 5-attempt retry budgets against a persistent 503 would take.
+	if elapsed > 2*time.Second {
+		t.Errorf("expected Create to give up close to createSearchTimeout, took %s", elapsed)
+	}
+}
+
+func newUnconfirmedInsertTestProvider(t *testing.T, zones ...string) *provider {
+	t.Helper()
+	v, err := New(
+		WithClient(http.DefaultClient),
+		WithZones(zones...),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+	p.maxTransientDelay = time.Millisecond
+	return p
+}
+
+func rateLimitedPollMock(zone string) {
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/"+zone+"/operations/operation-name").
 		Persist().
 		Reply(429).
 		AddHeader("Retry-After", "0").
 		JSON(map[string]interface{}{
 			"error": map[string]interface{}{"code": 429, "message": "Too Many Requests"},
 		})
+}
 
-	p := newCreateTestProvider(t)
-	p.rateLimit.minWindow = time.Millisecond
+// TestCreateReturnsNoInstanceOnOperationFailure verifies an
+// operation that reaches DONE with an error (here a quota failure) returns no
+// instance, since nothing was created.
+func TestCreateReturnsNoInstanceOnOperationFailure(t *testing.T) {
+	defer gock.Off()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
+		Reply(200).
+		JSON(familyQuotaOperationResponse("Quota 'N2_CPUS' exceeded"))
+
+	p := newUnconfirmedInsertTestProvider(t, "us-central1-a")
+
+	instance, err := p.Create(context.Background(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err == nil {
+		t.Fatalf("expected Create to fail")
+	}
+	if instance != nil {
+		t.Errorf("did not expect an instance after a definitive operation failure, got %v", instance)
+	}
+	var unconfirmed *insertUnconfirmedError
+	if errors.As(err, &unconfirmed) {
+		t.Errorf("a definitive operation failure is not an unconfirmed insert, got %v", err)
+	}
+}
+
+// TestCreateCandidateTimeoutStopsSearchAndReturnsInstance verifies that an
+// accepted Insert whose operation never finishes is cut off by createTimeout,
+// well before createSearchTimeout, and handed back for the reaper instead of
+// being retried in the next zone.
+func TestCreateCandidateTimeoutStopsSearchAndReturnsInstance(t *testing.T) {
+	defer gock.Off()
+
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Times(1).
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
+		Persist().
+		Reply(200).
+		BodyString(`{ "status": "RUNNING" }`)
+	nextZone := gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-b/instances").
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+
+	p := newUnconfirmedInsertTestProvider(t, "us-central1-a", "us-central1-b")
+	p.shuffleZones = noShuffle
+	p.createTimeout = 500 * time.Millisecond
+
+	logrusLogger, hook := logrustest.NewNullLogger()
+	ctx := logger.WithContext(context.Background(), logger.Logrus(logrus.NewEntry(logrusLogger)))
+
+	start := time.Now()
 	instance, err := p.Create(ctx, autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("expected Create to stop near createTimeout, took %s", elapsed)
+	}
 
 	var unconfirmed *insertUnconfirmedError
 	if !errors.As(err, &unconfirmed) {
 		t.Fatalf("expected an *insertUnconfirmedError, got %v", err)
 	}
-	if instance == nil || instance.ID != "agent-807jvfwj" {
-		t.Fatalf("expected the accepted instance to be returned, got %+v", instance)
+	if instance == nil || instance.ID != "agent-807jvfwj" || instance.Region != "us-central1-a" {
+		t.Fatalf("expected the timed-out instance's identity to be returned, got %v", instance)
 	}
-	if reinsert.Done() {
-		t.Errorf("expected the accepted name never to be inserted a second time")
+	if nextZone.Done() {
+		t.Errorf("expected the search to stop instead of trying the next zone")
+	}
+
+	var warned bool
+	for _, entry := range hook.AllEntries() {
+		if entry.Level == logrus.WarnLevel {
+			warned = true
+		}
+		if entry.Level <= logrus.ErrorLevel {
+			t.Errorf("did not expect an error-level log for a slow response, got %q", entry.Message)
+		}
+	}
+	if !warned {
+		t.Errorf("expected a warning for a slow response, got entries: %v", hook.AllEntries())
+	}
+}
+
+// runUnconfirmedInsertCase runs Create against a first zone whose mocks the
+// caller has set up, with a second zone that must not be tried, and returns
+// the result and the captured log.
+func runUnconfirmedInsertCase(t *testing.T, createTimeout time.Duration) (*autoscaler.Instance, *gock.Response, *logrustest.Hook, error) {
+	t.Helper()
+	nextZone := gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-b/instances").
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+
+	p := newUnconfirmedInsertTestProvider(t, "us-central1-a", "us-central1-b")
+	p.shuffleZones = noShuffle
+	p.createTimeout = createTimeout
+
+	logrusLogger, hook := logrustest.NewNullLogger()
+	ctx := logger.WithContext(context.Background(), logger.Logrus(logrus.NewEntry(logrusLogger)))
+
+	instance, err := p.Create(ctx, autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	return instance, nextZone, hook, err
+}
+
+func requireUnconfirmed(t *testing.T, instance *autoscaler.Instance, err error, nextZone *gock.Response) {
+	t.Helper()
+	var unconfirmed *insertUnconfirmedError
+	if !errors.As(err, &unconfirmed) {
+		t.Fatalf("expected an *insertUnconfirmedError, got %v", err)
+	}
+	if instance == nil || instance.ID != "agent-807jvfwj" || instance.Region != "us-central1-a" {
+		t.Fatalf("expected the instance's identity to be returned, got %v", instance)
+	}
+	if nextZone.Done() {
+		t.Errorf("expected the search to stop instead of trying the next zone")
+	}
+}
+
+// TestCreateInsertTimeoutReturnsInstanceForReaper verifies that an attempt
+// deadline during the Insert request itself, where Google may have accepted
+// the request, hands the instance back for the reaper instead of trying the
+// next zone.
+func TestCreateInsertTimeoutReturnsInstanceForReaper(t *testing.T) {
+	defer gock.Off()
+
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Reply(200).
+		Delay(5 * time.Second).
+		BodyString(`{ "name": "operation-name" }`)
+
+	instance, nextZone, hook, err := runUnconfirmedInsertCase(t, 500*time.Millisecond)
+	requireUnconfirmed(t, instance, err, nextZone)
+
+	var warned bool
+	for _, entry := range hook.AllEntries() {
+		if entry.Level == logrus.WarnLevel {
+			warned = true
+		}
+		if entry.Level <= logrus.ErrorLevel {
+			t.Errorf("did not expect an error-level log for a slow response, got %q", entry.Message)
+		}
+	}
+	if !warned {
+		t.Errorf("expected a warning for a slow response, got entries: %v", hook.AllEntries())
+	}
+}
+
+// TestCreateInsertNetworkErrorReturnsInstanceForReaper verifies that an Insert
+// that fails without any answer from Google is treated as possibly accepted.
+func TestCreateInsertNetworkErrorReturnsInstanceForReaper(t *testing.T) {
+	defer gock.Off()
+
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		ReplyError(errors.New("connection reset by peer"))
+
+	instance, nextZone, _, err := runUnconfirmedInsertCase(t, time.Minute)
+	requireUnconfirmed(t, instance, err, nextZone)
+}
+
+// TestCreateInsertTransientErrorsExhaustedReturnsInstanceForReaper verifies
+// that a transient status that survives every retry is treated as possibly
+// accepted.
+func TestCreateInsertTransientErrorsExhaustedReturnsInstanceForReaper(t *testing.T) {
+	defer gock.Off()
+
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Times(5).
+		Reply(503).
+		JSON(map[string]interface{}{
+			"error": map[string]interface{}{"code": 503, "message": "unavailable"},
+		})
+
+	instance, nextZone, _, err := runUnconfirmedInsertCase(t, time.Minute)
+	requireUnconfirmed(t, instance, err, nextZone)
+}
+
+// TestCreateInsertTransientThenDefinitiveReturnsInstanceForReaper verifies
+// that a definitive rejection on a retry does not hide an earlier attempt
+// whose outcome was unknown: that attempt may have been accepted. A rate limit
+// would otherwise be retried by the search with a fresh insert, which would hit
+// a name conflict if the first attempt had created the instance.
+func TestCreateInsertTransientThenDefinitiveReturnsInstanceForReaper(t *testing.T) {
+	for name, status := range map[string]int{"rate limit": 429, "conflict": 409} {
+		t.Run(name, func(t *testing.T) {
+			defer gock.Off()
+
+			gock.New("https://compute.googleapis.com").
+				Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+				Reply(503).
+				JSON(map[string]interface{}{
+					"error": map[string]interface{}{"code": 503, "message": "unavailable"},
+				})
+			gock.New("https://compute.googleapis.com").
+				Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+				Reply(status).
+				JSON(map[string]interface{}{
+					"error": map[string]interface{}{"code": status, "message": "rejected"},
+				})
+			reinsert := gock.New("https://compute.googleapis.com").
+				Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+				Reply(409).
+				JSON(map[string]interface{}{
+					"error": map[string]interface{}{"code": 409, "message": "already exists"},
+				})
+
+			instance, nextZone, _, err := runUnconfirmedInsertCase(t, time.Minute)
+			requireUnconfirmed(t, instance, err, nextZone)
+			if reinsert.Done() {
+				t.Errorf("expected no further insert after the unconfirmed attempt")
+			}
+		})
+	}
+}
+
+// TestCreateReadBackTimeoutReturnsInstance verifies that a deadline during
+// the follow-up read logs a warning, not an error, and still hands the
+// instance back for the reaper.
+func TestCreateReadBackTimeoutReturnsInstance(t *testing.T) {
+	defer gock.Off()
+
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
+		Reply(200).
+		BodyString(`{ "status": "DONE" }`)
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/instances/agent-807jvfwj").
+		Reply(200).
+		Delay(5 * time.Second).
+		BodyString(`{}`)
+
+	instance, nextZone, hook, err := runUnconfirmedInsertCase(t, 500*time.Millisecond)
+	requireUnconfirmed(t, instance, err, nextZone)
+
+	var warned bool
+	for _, entry := range hook.AllEntries() {
+		if entry.Level == logrus.WarnLevel {
+			warned = true
+		}
+		if entry.Level <= logrus.ErrorLevel {
+			t.Errorf("did not expect an error-level log for a slow response, got %q", entry.Message)
+		}
+	}
+	if !warned {
+		t.Errorf("expected a warning for a slow response, got entries: %v", hook.AllEntries())
+	}
+}
+
+func TestInsertOutcomeKnown(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"rejection", &googleapi.Error{Code: 400}, true},
+		{"conflict", &googleapi.Error{Code: 409}, true},
+		{"rate limited", &retryAfterError{Err: &googleapi.Error{Code: 429}}, true},
+		{"transient status", &googleapi.Error{Code: 503}, false},
+		{"stockout with transient status", &googleapi.Error{Code: 503, Errors: []googleapi.ErrorItem{{Reason: "ZONE_RESOURCE_POOL_EXHAUSTED"}}}, true},
+		{"stockout message with transient status", &googleapi.Error{Code: 503, Message: "The zone does not have enough resources available (STOCKOUT)"}, true},
+		{"transient status with unrelated reason", &googleapi.Error{Code: 503, Errors: []googleapi.ErrorItem{{Reason: "backendError"}}}, false},
+		{"deadline", context.DeadlineExceeded, false},
+		{"canceled", context.Canceled, false},
+		{"network", errors.New("connection reset by peer"), false},
+	}
+	for _, test := range tests {
+		if got := insertOutcomeKnown(test.err); got != test.want {
+			t.Errorf("%s: want %v, got %v", test.name, test.want, got)
+		}
+	}
+}
+
+// TestNoteZoneOutcomeSkipsErrorLogOnceSearchContextExpired verifies that
+// the candidates failing instantly after the search ran out of time are not
+// each logged at Error, while a real failure still is.
+func TestNoteZoneOutcomeSkipsErrorLogOnceSearchContextExpired(t *testing.T) {
+	p := newUnconfirmedInsertTestProvider(t, "us-central1-a")
+	s := &createSearch{p: p, opts: autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"}}
+
+	logrusLogger, hook := logrustest.NewNullLogger()
+	base := logger.WithContext(context.Background(), logger.Logrus(logrus.NewEntry(logrusLogger)))
+	expired, cancel := context.WithTimeout(base, time.Nanosecond)
+	defer cancel()
+	<-expired.Done()
+
+	s.noteZoneOutcome(expired, "us-central1-a", "n4-standard-8", "pd-standard", fmt.Errorf("insert: %w", context.DeadlineExceeded))
+	if n := len(hook.AllEntries()); n != 0 {
+		t.Errorf("expected no log for a deadline error after the search expired, got %v", hook.AllEntries())
+	}
+
+	// A genuine failure must still reach Error even if time has run out.
+	s.noteZoneOutcome(expired, "us-central1-a", "n4-standard-8", "pd-standard", errors.New("invalid machine type"))
+	// And a deadline error while the search ctx is still live is not ours to hide.
+	s.noteZoneOutcome(base, "us-central1-a", "n4-standard-8", "pd-standard", context.DeadlineExceeded)
+	var errorLogs int
+	for _, entry := range hook.AllEntries() {
+		if entry.Level == logrus.ErrorLevel {
+			errorLogs++
+		}
+	}
+	if errorLogs != 2 {
+		t.Errorf("expected 2 Error logs (real failure, live-ctx deadline), got %d: %v", errorLogs, hook.AllEntries())
 	}
 }
 

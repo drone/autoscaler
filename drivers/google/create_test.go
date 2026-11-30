@@ -394,6 +394,56 @@ func mockAcceptedInsert() {
 		BodyString(`{ "name": "operation-name" }`)
 }
 
+// deadlineRecorder records whether each outgoing request carried a context
+// deadline.
+type deadlineRecorder struct {
+	next        http.RoundTripper
+	hadDeadline bool
+}
+
+func (d *deadlineRecorder) RoundTrip(r *http.Request) (*http.Response, error) {
+	if _, ok := r.Context().Deadline(); ok {
+		d.hadDeadline = true
+	}
+	return d.next.RoundTrip(r)
+}
+
+// TestCreateWithoutTimeoutAddsNoDeadline verifies that when createTimeout is
+// unset (the default), Create does not impose a deadline of its own.
+func TestCreateWithoutTimeoutAddsNoDeadline(t *testing.T) {
+	defer gock.Off()
+
+	mockAcceptedInsert()
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
+		Reply(200).
+		BodyString(`{ "status": "DONE" }`)
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/instances/agent-807jvfwj").
+		Reply(200).
+		BodyString(`{ "networkInterfaces": [ { "accessConfigs": [ { "natIP": "1.2.3.4" } ] } ] }`)
+
+	rec := &deadlineRecorder{next: http.DefaultTransport}
+	v, err := New(
+		WithClient(&http.Client{Transport: rec}),
+		WithZones("us-central1-a"),
+		WithProject("my-project"),
+		WithUserData("#cloud-init"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := v.(*provider)
+	p.init.Do(func() {})
+
+	if _, err := p.Create(context.Background(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"}); err != nil {
+		t.Fatal(err)
+	}
+	if rec.hadDeadline {
+		t.Error("expected no context deadline on requests when createTimeout is unset")
+	}
+}
+
 // TestCreateReturnsInstanceWhenOperationPollTimesOut verifies that once
 // Google has accepted the insert, a poll that never reaches DONE before
 // createTimeout does not drop the VM: Create returns its identity alongside

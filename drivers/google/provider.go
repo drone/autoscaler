@@ -59,7 +59,8 @@ type provider struct {
 	rateLimiter *rate.Limiter
 
 	// createTimeout bounds one Create attempt: the insert, its operation poll
-	// and the follow-up get.
+	// and the follow-up get. Zero or negative disables the limit, leaving only
+	// the deadline of the context the caller passes in.
 	createTimeout time.Duration
 
 	// destroyTimeout bounds Destroy: asking Google to delete and waiting for
@@ -91,9 +92,6 @@ func New(opts ...Option) (autoscaler.Provider, error) {
 	}
 	if p.size == "" {
 		p.size = "n1-standard-1"
-	}
-	if p.createTimeout <= 0 {
-		p.createTimeout = 3 * time.Minute
 	}
 	if p.destroyTimeout == 0 {
 		p.destroyTimeout = 15 * time.Minute

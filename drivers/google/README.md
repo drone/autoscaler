@@ -26,7 +26,7 @@ Setting `DRONE_GOOGLE_PROJECT` selects this driver.
 | `DRONE_GOOGLE_USERDATA_FILE` | | Path to a cloud-init template. Takes precedence over `DRONE_GOOGLE_USERDATA` if both are set, and must be readable at startup. |
 | `DRONE_GOOGLE_USERDATA_KEY` | `user-data` | Metadata key the template is stored under, so it can be set to a startup script instead. |
 | `DRONE_GOOGLE_READ_RATELIMIT` | `25` | Requests per second for operation-status reads. |
-| `DRONE_GOOGLE_SERVER_CREATE_TIMEOUT` | `3m` | Longest a `Create` call may take. See [Timeouts](#timeouts). |
+| `DRONE_GOOGLE_SERVER_CREATE_TIMEOUT` | unset (no limit of its own) | Longest a `Create` call may take. Optional; see [Timeouts](#timeouts) before setting it. |
 
 The destroy timeout and retry timings below are provider defaults and are not exposed as environment variables.
 
@@ -40,10 +40,10 @@ Transient errors (408, 500, 502, 503, 504) are retried with a capped exponential
 
 ## Timeouts
 
-- **Create** (`DRONE_GOOGLE_SERVER_CREATE_TIMEOUT`): bounds the whole call, from the insert through its operation poll and the follow-up read.
+- **Create** (`DRONE_GOOGLE_SERVER_CREATE_TIMEOUT`): when set, bounds the whole call, from the insert through its operation poll and the follow-up read. It is unset by default, so `Create` adds no deadline of its own and is bounded only by the deadline the autoscaler engine already gives it (one hour). A value of zero or less also means no limit.
 - **Destroy**: bounded to 15 minutes, covering both the delete request and waiting for the delete operation.
 
-Choose the create timeout above what a slow-but-successful creation takes. A timeout that fires after Google accepted the insert leaves an instance that may still come up, and that instance is then cleaned up (see below), so too low a value turns working creations into failures.
+Setting a create timeout is only recommended when the reaper is enabled (`DRONE_REAPER_ENABLED`) and/or another automated process cleans up stray instances. A timeout that fires after Google accepted the insert leaves an instance that may still come up. The reaper (see below) is what destroys it. Without the reaper or some other cleanup, that VM keeps running untracked. Also choose a value above what a slow-but-successful creation takes, because a value that is too low turns working creations into failures. The timeout also covers the one-time default firewall rule setup that the first `Create` performs.
 
 ## Unconfirmed inserts
 
@@ -66,6 +66,6 @@ The engine records the server as errored along with its ID, and the reaper (`DRO
 
 ## Logging
 
-- A slow response, where the create timeout elapsed before the insert finished, logs at Warn.
+- A slow response, where a deadline (the create timeout, if set) elapsed before the insert finished, logs at Warn.
 - A failed insert operation, a failed read-back, and a failed delete operation log at Error.
 - A delete that was accepted but could not be confirmed logs at Warn.

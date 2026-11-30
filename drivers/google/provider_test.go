@@ -373,8 +373,8 @@ func TestDefaultTimeouts(t *testing.T) {
 	}
 	p := v.(*provider)
 
-	if got, want := p.createTimeout, 3*time.Minute; got != want {
-		t.Errorf("Want createTimeout %s, got %s", want, got)
+	if got := p.createTimeout; got != 0 {
+		t.Errorf("Want createTimeout disabled (0) by default, got %s", got)
 	}
 	if got, want := p.destroyTimeout, 15*time.Minute; got != want {
 		t.Errorf("Want destroyTimeout %s, got %s", want, got)
@@ -384,7 +384,7 @@ func TestDefaultTimeouts(t *testing.T) {
 	}
 }
 
-func TestWithCreateTimeoutOverridesDefault(t *testing.T) {
+func TestWithCreateTimeoutSetsLimit(t *testing.T) {
 	v, err := New(
 		WithClient(http.DefaultClient),
 		WithCreateTimeout(45*time.Second),
@@ -397,7 +397,7 @@ func TestWithCreateTimeoutOverridesDefault(t *testing.T) {
 	}
 }
 
-func TestNonPositiveCreateTimeoutFallsBackToDefault(t *testing.T) {
+func TestNonPositiveCreateTimeoutDisablesLimit(t *testing.T) {
 	for _, d := range []time.Duration{0, -time.Second} {
 		v, err := New(
 			WithClient(http.DefaultClient),
@@ -406,8 +406,8 @@ func TestNonPositiveCreateTimeoutFallsBackToDefault(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, want := v.(*provider).createTimeout, 3*time.Minute; got != want {
-			t.Errorf("Want createTimeout %s for %s, got %s", want, d, got)
+		if got := v.(*provider).createTimeout; got > 0 {
+			t.Errorf("Want no createTimeout for %s, got %s", d, got)
 		}
 	}
 }

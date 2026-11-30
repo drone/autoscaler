@@ -180,7 +180,7 @@ type (
 			Zone                []string          `envconfig:"DRONE_GOOGLE_ZONE"`
 			UserDataKey         string            `envconfig:"DRONE_GOOGLE_USERDATA_KEY" default:"user-data"`
 			RateLimit           int               `envconfig:"DRONE_GOOGLE_READ_RATELIMIT" default:"25"`
-			CreateTimeout       time.Duration     `envconfig:"DRONE_GOOGLE_SERVER_CREATE_TIMEOUT" default:"3m"`
+			CreateTimeout       time.Duration     `envconfig:"DRONE_GOOGLE_SERVER_CREATE_TIMEOUT"`
 		}
 
 		HetznerCloud struct {

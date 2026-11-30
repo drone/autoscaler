@@ -42,11 +42,14 @@ func (e *insertUnconfirmedError) Error() string {
 // Unwrap lets errors.Is/errors.As see through to the underlying error.
 func (e *insertUnconfirmedError) Unwrap() error { return e.Err }
 
-// Create provisions an instance. createTimeout bounds the whole call: the
-// insert, its operation poll and the follow-up get.
+// Create provisions an instance. If createTimeout is set it bounds the whole
+// call: the insert, its operation poll and the follow-up get.
 func (p *provider) Create(ctx context.Context, opts autoscaler.InstanceCreateOpts) (*autoscaler.Instance, error) {
-	ctx, cancel := context.WithTimeout(ctx, p.createTimeout)
-	defer cancel()
+	if p.createTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, p.createTimeout)
+		defer cancel()
+	}
 
 	p.init.Do(func() {
 		p.setup(ctx)

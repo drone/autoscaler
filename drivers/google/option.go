@@ -171,7 +171,8 @@ func WithRateLimit(limitAmount int) Option {
 }
 
 // WithCreateTimeout returns an option to set createTimeout, the upper bound
-// on one Create attempt. Zero leaves the 3-minute default from New in place.
+// on one Create attempt. Zero or negative (the default) applies no limit of
+// its own, so only the caller's context deadline bounds Create.
 func WithCreateTimeout(timeout time.Duration) Option {
 	return func(p *provider) {
 		p.createTimeout = timeout

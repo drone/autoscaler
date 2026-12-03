@@ -118,6 +118,7 @@ func TestLoad(t *testing.T) {
 		"DRONE_GOOGLE_USERDATA":            "#cloud-init",
 		"DRONE_GOOGLE_USERDATA_FILE":       "/path/to/cloud/init.yml",
 		"DRONE_GOOGLE_READ_RATELIMIT":      "20",
+		"DRONE_GOOGLE_SERVER_CREATE_TIMEOUT": "3m",
 		"DRONE_AMAZON_IMAGE":               "ami-07f84a50d2dec2fa4",
 		"DRONE_AMAZON_INSTANCE":            "t3.medium",
 		"DRONE_AMAZON_PRIVATE_IP":          "true",
@@ -304,7 +305,8 @@ var jsonConfig = []byte(`{
     "UserData": "#cloud-init",
     "UserDataFile": "/path/to/cloud/init.yml",
     "UserDataKey": "user-data",
-	"RateLimit": 20
+	"RateLimit": 20,
+	"CreateTimeout": 180000000000
   },
   "HetznerCloud": {
     "Token": "12345678",

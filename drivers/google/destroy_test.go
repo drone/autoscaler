@@ -325,6 +325,7 @@ func TestDestroyRateLimitedPollGivesUpAfterMaxRetries(t *testing.T) {
 
 	p := newDestroyTestProvider(t)
 	p.rateLimit.maxOperationRetries = 1
+	p.rateLimit.minWindow = time.Millisecond
 
 	err := p.Destroy(context.Background(), destroyTestInstance)
 	var rl *retryAfterError
@@ -336,10 +337,10 @@ func TestDestroyRateLimitedPollGivesUpAfterMaxRetries(t *testing.T) {
 	}
 }
 
-// TestDestroyPublishesRateLimitIntoSharedWindow pins that a rate limit
-// Destroy hits while polling is recorded for every other caller to see -
-// intentional, since the quota is shared across Create and Destroy.
-func TestDestroyPublishesRateLimitIntoSharedWindow(t *testing.T) {
+// TestDestroyPollRateLimitIsNotPublished pins that a rate limit hit while
+// polling the delete operation is a read-quota hit and is not recorded in the
+// shared insert window.
+func TestDestroyPollRateLimitIsNotPublished(t *testing.T) {
 	defer gock.Off()
 
 	gock.New("https://compute.googleapis.com").
@@ -356,15 +357,14 @@ func TestDestroyPublishesRateLimitIntoSharedWindow(t *testing.T) {
 		})
 
 	p := newDestroyTestProvider(t)
-	// Short enough that waiting out the 30s Retry-After can't fit, so
-	// Destroy gives up immediately instead of sleeping - after recording.
+	// Too short to wait out the 30s Retry-After, so Destroy gives up at once.
 	p.destroyTimeout = 100 * time.Millisecond
 
 	if err := p.Destroy(context.Background(), destroyTestInstance); err == nil {
 		t.Fatalf("expected Destroy to give up rather than wait out the Retry-After")
 	}
-	if remaining, limited := p.rateLimitBackoff(); !limited || remaining < 20*time.Second {
-		t.Errorf("expected Destroy to publish the ~30s rate limit into the shared window, got limited=%v remaining=%s", limited, remaining)
+	if _, limited := p.rateLimitBackoff(); limited {
+		t.Errorf("expected a poll rate limit not to be published into the shared window")
 	}
 }
 

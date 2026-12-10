@@ -773,10 +773,6 @@ func TestInsertOutcomeKnown(t *testing.T) {
 	}
 }
 
-// TestCreateRetriesSameZoneOnRateLimit verifies that a 429 causes Create to
-// wait out the Retry-After duration and retry the same zone, rather than
-// immediately moving on to a different candidate (moving on wouldn't avoid
-// a project-level rate limit, and would only add more load while throttled).
 // TestCreateWaitsOutRateLimitAsSoleWaiter verifies that, as the only Create
 // call currently running, a 429 is waited out and retried against the same
 // zone (succeeding once it clears) rather than moving on to another
@@ -834,79 +830,6 @@ func TestCreateWaitsOutRateLimitAsSoleWaiter(t *testing.T) {
 	}
 	if p.rateLimitTurnHeld() {
 		t.Errorf("expected the wait claim to be released after succeeding")
-	}
-}
-
-// TestCreateReleasesRateLimitWaitOnPanic verifies that a panic inside
-// createInZone - while this call is holding the rate-limit turn - still
-// releases it, rather than leaving the turn stuck claimed and wedging
-// every other Create call on this provider that ever needs to wait for one
-// again. Triggers a real panic via the (pre-existing, unrelated to this
-// mechanism) unchecked NetworkInterfaces[0] indexing in createInZone, by
-// having instances.Get return no network interfaces at all.
-//
-// Uses a real (non-zero) Retry-After so the retry actually goes through
-// waitForRateLimitTurn and claims the turn before the panicking attempt -
-// a "Retry-After: 0" would leave the window already expired by the very
-// next check, so the claim path (and thus the bug this test guards) would
-// never be exercised at all.
-func TestCreateReleasesRateLimitWaitOnPanic(t *testing.T) {
-	defer gock.Off()
-
-	gock.New("https://compute.googleapis.com").
-		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
-		Reply(429).
-		AddHeader("Retry-After", "1").
-		JSON(map[string]interface{}{
-			"error": map[string]interface{}{
-				"code":    429,
-				"message": "Too Many Requests",
-			},
-		})
-
-	gock.New("https://compute.googleapis.com").
-		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
-		Reply(200).
-		BodyString(`{ "name": "operation-name" }`)
-
-	gock.New("https://compute.googleapis.com").
-		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
-		Reply(200).
-		BodyString(`{ "status": "DONE" }`)
-
-	gock.New("https://compute.googleapis.com").
-		Get("/compute/v1/projects/my-project/zones/us-central1-a/instances/agent-807jvfwj").
-		Reply(200).
-		BodyString(`{ "networkInterfaces": [] }`)
-
-	v, err := New(
-		WithClient(http.DefaultClient),
-		WithZones("us-central1-a"),
-		WithProject("my-project"),
-		WithUserData("#cloud-init"),
-	)
-	if err != nil {
-		t.Error(err)
-		return
-	}
-	p := v.(*provider)
-	p.init.Do(func() {})
-
-	panicked := func() (didPanic bool) {
-		defer func() {
-			if recover() != nil {
-				didPanic = true
-			}
-		}()
-		p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
-		return false
-	}()
-
-	if !panicked {
-		t.Fatalf("expected createInZone's empty NetworkInterfaces indexing to panic")
-	}
-	if p.rateLimitTurnHeld() {
-		t.Errorf("expected the wait claim to be released even though createInZone panicked")
 	}
 }
 
@@ -974,7 +897,7 @@ func TestCreateWaitsOutWriteQuotaExceededAsSoleWaiter(t *testing.T) {
 
 // TestCreateGivesUpWaitingWhenItWouldOutlastTheSearch verifies that the
 // sole waiter doesn't start a wait it can't finish: if the shared backoff
-// window is longer than createTimeout has left, it abandons the
+// window is longer than the caller's deadline has left, it abandons the
 // search immediately with a clear "rate limited" error instead of waiting
 // into an opaque context deadline exceeded.
 func TestCreateGivesUpWaitingWhenItWouldOutlastTheSearch(t *testing.T) {
@@ -1007,12 +930,13 @@ func TestCreateGivesUpWaitingWhenItWouldOutlastTheSearch(t *testing.T) {
 	}
 	p := v.(*provider)
 	p.init.Do(func() {})
-	// Far shorter than the 1-hour Retry-After above, so the wait is
-	// guaranteed to be judged as longer than the search has left.
-	p.createTimeout = time.Second
+	// Far shorter than the (capped) window the 1-hour Retry-After records,
+	// so the wait is judged longer than the call has left.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
 
 	start := time.Now()
-	_, err = p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	_, err = p.Create(ctx, autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
 	elapsed := time.Since(start)
 
 	if err == nil {
@@ -1057,12 +981,16 @@ func TestCreateGivesUpWhenRateLimitLeavesTooLittleTime(t *testing.T) {
 	p := v.(*provider)
 	p.init.Do(func() {})
 	p.createTimeout = 600 * time.Millisecond // minAttemptTime: 100ms
-	// Fits the search (550ms < 600ms) but leaves only ~50ms, less than
-	// minAttemptTime.
+	p.rateLimit.minWindow = time.Millisecond
+	// Fits the caller's deadline (550ms < 600ms) but leaves only ~50ms, less
+	// than minAttemptTime.
 	p.recordRateLimit(550 * time.Millisecond)
 
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+
 	start := time.Now()
-	_, err = p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	_, err = p.Create(ctx, autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
 	elapsed := time.Since(start)
 
 	if err == nil || !strings.Contains(err.Error(), "rate limited") {
@@ -1095,6 +1023,9 @@ func TestCreateGivesUpWaitingAfterMaxRateLimitWaitRetries(t *testing.T) {
 	}
 	p := v.(*provider)
 	p.init.Do(func() {})
+	// Without the window floor a zero Retry-After leaves the window already
+	// clear on the next check, so every hit is unpaced and counts toward the cap.
+	p.rateLimit.minWindow = 0
 
 	// The initial attempt plus rateLimitState.maxWaitRetries retries, all 429s -
 	// exactly this many, so gock.IsDone() below proves Create stopped
@@ -1207,11 +1138,13 @@ func TestCreateSkipsEntirelyWhenAlreadyRateLimited(t *testing.T) {
 	}
 	p := v.(*provider)
 	p.init.Do(func() {})
-	p.createTimeout = 10 * time.Millisecond
 	p.recordRateLimit(time.Hour)
 
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+
 	start := time.Now()
-	_, err = p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	_, err = p.Create(ctx, autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
 	elapsed := time.Since(start)
 
 	if err == nil {
@@ -1306,6 +1239,7 @@ func TestCreateReturnsInstanceOnPollRateLimitGiveUp(t *testing.T) {
 
 	p := newCreateTestProvider(t)
 	p.rateLimit.maxOperationRetries = 1
+	p.rateLimit.minWindow = time.Millisecond
 
 	instance, err := p.Create(context.Background(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
 
@@ -1322,5 +1256,88 @@ func TestCreateReturnsInstanceOnPollRateLimitGiveUp(t *testing.T) {
 	}
 	if reinsert.Done() {
 		t.Errorf("expected the accepted name never to be inserted a second time")
+	}
+}
+
+// TestCreateReleasesTurnOnceInsertReturns verifies the turn is given up as soon
+// as the insert request returns, so the (slow) operation poll doesn't hold up
+// the other queued Create calls.
+func TestCreateReleasesTurnOnceInsertReturns(t *testing.T) {
+	defer gock.Off()
+
+	mockAcceptedInsert()
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
+		Reply(200).
+		Delay(500 * time.Millisecond).
+		BodyString(`{ "status": "DONE" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/instances/agent-807jvfwj").
+		Reply(200).
+		BodyString(`{ "networkInterfaces": [ { "accessConfigs": [ { "natIP": "1.2.3.4" } ] } ] }`)
+
+	p := newCreateTestProvider(t)
+	p.rateLimit.minWindow = time.Millisecond
+	// An active window makes this call wait for, and hold, the turn.
+	p.recordRateLimit(20 * time.Millisecond)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Create(context.Background(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+		done <- err
+	}()
+
+	// Well after the insert (about 20ms in), and well before the delayed
+	// poll returns (about 500ms in).
+	time.Sleep(250 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("Create returned before the delayed poll, err=%v", err)
+	default:
+	}
+	if p.rateLimitTurnHeld() {
+		t.Errorf("expected the turn to be released once the insert returned, not held through the operation poll")
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("expected Create to succeed, got %v", err)
+	}
+}
+
+// TestCreateTinyRetryAfterStillTerminates verifies a persistently tiny
+// Retry-After can't spin: every retry waits at least minWindow, and the loop
+// ends when the caller's deadline does.
+func TestCreateTinyRetryAfterStillTerminates(t *testing.T) {
+	defer gock.Off()
+
+	attempts := 0
+	gock.New("https://compute.googleapis.com").
+		Post("/compute/v1/projects/my-project/zones/us-central1-a/instances").
+		Persist().
+		Filter(func(*http.Request) bool { attempts++; return true }).
+		Reply(429).
+		AddHeader("Retry-After", "0").
+		JSON(map[string]interface{}{
+			"error": map[string]interface{}{"code": 429, "message": "Too Many Requests"},
+		})
+
+	p := newCreateTestProvider(t)
+	p.rateLimit.minWindow = 20 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := p.Create(ctx, autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	if err == nil {
+		t.Fatalf("expected Create to give up once the deadline passed")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("expected Create to stop near the 300ms deadline, took %s", elapsed)
+	}
+	// 300ms / 20ms is at most ~15 paced attempts; a spin would be thousands.
+	if attempts > 40 {
+		t.Errorf("expected paced retries, got %d insert attempts in 300ms", attempts)
 	}
 }

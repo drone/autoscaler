@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math/rand"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/drone/autoscaler"
@@ -54,9 +55,10 @@ func (p *provider) rateLimitBackoff() (time.Duration, bool) {
 	return remaining, true
 }
 
-// recordRateLimit starts or extends the shared backoff window. It never
-// shrinks it.
+// recordRateLimit starts or extends the shared backoff window, clamped to
+// [minWindow, maxWindow]. It never shrinks it.
 func (p *provider) recordRateLimit(after time.Duration) {
+	after = p.rateLimit.clamp(after)
 	p.rateLimit.mu.Lock()
 	defer p.rateLimit.mu.Unlock()
 	until := time.Now().Add(after)
@@ -65,13 +67,16 @@ func (p *provider) recordRateLimit(after time.Duration) {
 	}
 }
 
-// attemptInZone makes one createInZone attempt, records any rate limit, then
-// releases the turn if this attempt held one (waited). The window is extended
-// before the release so the next turn holder sees it. The release is deferred
-// so a panic can't leave the turn claimed.
+// attemptInZone makes one createInZone attempt. If this attempt holds the turn
+// (waited), createInZone gives it up as soon as the insert request returns,
+// since only the insert counts against the write quota. The deferred release
+// covers every other path, including a panic.
 func (p *provider) attemptInZone(ctx context.Context, opts autoscaler.InstanceCreateOpts, zone, size, diskType string, waited bool) (*autoscaler.Instance, error) {
+	insertDone := func() {}
 	if waited {
-		defer p.rateLimit.turn.Release(1)
+		var once sync.Once
+		insertDone = func() { once.Do(func() { p.rateLimit.turnSem().Release(1) }) }
+		defer insertDone()
 	}
 	// Bounds this attempt only, not the wait for a turn.
 	if p.createTimeout > 0 {
@@ -79,12 +84,7 @@ func (p *provider) attemptInZone(ctx context.Context, opts autoscaler.InstanceCr
 		ctx, cancel = context.WithTimeout(ctx, p.createTimeout)
 		defer cancel()
 	}
-	instance, err := p.createInZone(ctx, opts, zone, size, diskType)
-	var rl *retryAfterError
-	if errors.As(err, &rl) {
-		p.recordRateLimit(rl.retryAfter)
-	}
-	return instance, err
+	return p.createInZone(ctx, opts, zone, size, diskType, insertDone)
 }
 
 // minAttemptTime is the least time that must remain to start an attempt after
@@ -108,7 +108,7 @@ func waitUntilFits(ctx context.Context, wait, minRemaining time.Duration) error 
 }
 
 // waitForRateLimitTurn waits out the shared backoff window, then claims the
-// turn (FIFO). It returns an error if ctx ends or the wait would leave less
+// turn, queueing in order on a best-effort basis. It returns an error if ctx ends or the wait would leave less
 // than minAttemptTime.
 func (p *provider) waitForRateLimitTurn(ctx context.Context) error {
 	for {
@@ -122,14 +122,14 @@ func (p *provider) waitForRateLimitTurn(ctx context.Context) error {
 			continue // the window may have been extended while waiting
 		}
 		// Only one call attempts at a time while limited. The holder
-		// releases the turn in attemptInZone.
-		if err := p.rateLimit.turn.Acquire(ctx, 1); err != nil {
+		// releases the turn once its insert returns (see attemptInZone).
+		if err := p.rateLimit.turnSem().Acquire(ctx, 1); err != nil {
 			return err
 		}
 		// The previous holder may have extended the window before releasing.
 		// If so, give the turn back and wait.
 		if _, limited := p.rateLimitBackoff(); limited {
-			p.rateLimit.turn.Release(1)
+			p.rateLimit.turnSem().Release(1)
 			continue
 		}
 		return nil
@@ -147,15 +147,10 @@ type createSearch struct {
 	rateLimitHitsWithoutWaiting int
 }
 
-// Create provisions an instance in a random zone. If createTimeout is set, it
-// bounds the whole call, including rate-limit waits.
+// Create provisions an instance in a random zone. createTimeout, if set,
+// bounds each attempt (see attemptInZone); rate-limit waits are bounded only
+// by ctx.
 func (p *provider) Create(ctx context.Context, opts autoscaler.InstanceCreateOpts) (*autoscaler.Instance, error) {
-	if p.createTimeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, p.createTimeout)
-		defer cancel()
-	}
-
 	s := &createSearch{p: p, opts: opts}
 
 	// select random zone from the list
@@ -230,8 +225,9 @@ func (s *createSearch) noteRateLimitHit(ctx context.Context, zone, size string, 
 	return fmt.Errorf("rate limited: hit the limit %d times in a row without waiting - giving up: %w", s.rateLimitHitsWithoutWaiting, rl)
 }
 
-// createInZone provisions one instance of size in zone.
-func (p *provider) createInZone(ctx context.Context, opts autoscaler.InstanceCreateOpts, zone, size, diskType string) (*autoscaler.Instance, error) {
+// createInZone provisions one instance of size in zone. It calls insertDone as
+// soon as the insert request has returned, accepted or not.
+func (p *provider) createInZone(ctx context.Context, opts autoscaler.InstanceCreateOpts, zone, size, diskType string, insertDone func()) (*autoscaler.Instance, error) {
 	p.init.Do(func() {
 		p.setup(ctx)
 	})
@@ -355,6 +351,12 @@ func (p *provider) createInZone(ctx context.Context, opts autoscaler.InstanceCre
 		}
 		return err
 	})
+	// Record before giving up the turn so the next holder sees the window.
+	var rl *retryAfterError
+	if errors.As(err, &rl) {
+		p.recordRateLimit(rl.retryAfter)
+	}
+	insertDone()
 	if err != nil {
 		if possibleCreationHidden || !insertOutcomeKnown(err) {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -368,8 +370,7 @@ func (p *provider) createInZone(ctx context.Context, opts autoscaler.InstanceCre
 		}
 		// A rate limit is retried by the caller, which logs it once there
 		// instead of at Error on every attempt.
-		var rl *retryAfterError
-		if !errors.As(err, &rl) {
+		if rl == nil {
 			logger.WithError(err).
 				Errorln("instance insert failed")
 		}

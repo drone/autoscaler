@@ -162,8 +162,9 @@ func (e *operationError) Error() string {
 
 // waitOperation polls a compute operation until it is DONE, returning its
 // error (if any) only then, or until ctx ends. get performs one poll; label
-// names the operation in logs. Rate limits are recorded in the shared window
-// and capped at maxOperationRetries.
+// names the operation in logs. A rate limit here is a read-quota hit, so it is
+// waited out locally and not recorded in the shared insert window. After
+// maxOperationRetries consecutive rate limits it gives up.
 func (p *provider) waitOperation(ctx context.Context, label string, get func() (*compute.Operation, error)) error {
 	rateLimitHits := 0
 	for {
@@ -172,8 +173,6 @@ func (p *provider) waitOperation(ctx context.Context, label string, get func() (
 			var rl *retryAfterError
 			if errors.As(err, &rl) {
 				rateLimitHits++
-				// Record before sleeping so the shared window is already extended.
-				p.recordRateLimit(rl.retryAfter)
 				if rateLimitHits > p.rateLimit.maxOperationRetries {
 					logger.FromContext(ctx).
 						WithField("operation", label).
@@ -181,16 +180,18 @@ func (p *provider) waitOperation(ctx context.Context, label string, get func() (
 						Infoln("rate limited, giving up on this operation - hit the limit too many times in a row")
 					return fmt.Errorf("rate limited: hit the limit %d times in a row polling %s - giving up: %w", rateLimitHits, label, rl)
 				}
-				if err := waitUntilFits(ctx, rl.retryAfter, 0); err != nil {
+				wait := p.rateLimit.clamp(rl.retryAfter)
+				if err := waitUntilFits(ctx, wait, 0); err != nil {
 					return err
 				}
-				if err := sleepOrDone(ctx, rl.retryAfter); err != nil {
+				if err := sleepOrDone(ctx, wait); err != nil {
 					return err
 				}
 				continue
 			}
 			return err
 		}
+		rateLimitHits = 0
 
 		// Only act on the outcome once the operation is DONE: an operation
 		// can report its error while still RUNNING. A failed instance insert

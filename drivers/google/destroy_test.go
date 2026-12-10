@@ -300,3 +300,93 @@ func TestDestroyTimeoutAppliesToTheDeleteRequestItself(t *testing.T) {
 		t.Errorf("expected Destroy to give up near destroyTimeout (50ms), took %s", elapsed)
 	}
 }
+
+// TestDestroyRateLimitedPollIsBoundedByDestroyTimeout verifies that a delete
+// whose operation poll stays rate limited keeps polling until destroyTimeout,
+// then returns an error, leaving the server for the reaper to retry.
+func TestDestroyRateLimitedPollIsBoundedByDestroyTimeout(t *testing.T) {
+	defer gock.Off()
+
+	gock.New("https://compute.googleapis.com").
+		Delete("/compute/v1/projects/my-project/zones/us-central1-a/instances/my-instance").
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
+		Persist().
+		Reply(429).
+		AddHeader("Retry-After", "0").
+		JSON(map[string]interface{}{
+			"error": map[string]interface{}{"code": 429, "message": "Too Many Requests"},
+		})
+
+	p := newDestroyTestProvider(t)
+	p.destroyTimeout = 100 * time.Millisecond
+	p.rateLimit.minWindow = time.Millisecond
+
+	start := time.Now()
+	if err := p.Destroy(context.Background(), destroyTestInstance); err == nil {
+		t.Fatalf("expected an error once destroyTimeout elapses")
+	}
+	if elapsed := time.Since(start); elapsed < 50*time.Millisecond || elapsed > time.Second {
+		t.Errorf("expected polling to continue until near destroyTimeout (100ms), took %s", elapsed)
+	}
+}
+
+// TestDestroyPollRateLimitIsNotPublished pins that a rate limit hit while
+// polling the delete operation is a read-quota hit and is not recorded in the
+// shared insert window.
+func TestDestroyPollRateLimitIsNotPublished(t *testing.T) {
+	defer gock.Off()
+
+	gock.New("https://compute.googleapis.com").
+		Delete("/compute/v1/projects/my-project/zones/us-central1-a/instances/my-instance").
+		Reply(200).
+		BodyString(`{ "name": "operation-name" }`)
+
+	gock.New("https://compute.googleapis.com").
+		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
+		Reply(429).
+		AddHeader("Retry-After", "30").
+		JSON(map[string]interface{}{
+			"error": map[string]interface{}{"code": 429, "message": "Too Many Requests"},
+		})
+
+	p := newDestroyTestProvider(t)
+	// Too short to wait out the 30s Retry-After, so Destroy gives up at once.
+	p.destroyTimeout = 100 * time.Millisecond
+
+	if err := p.Destroy(context.Background(), destroyTestInstance); err == nil {
+		t.Fatalf("expected Destroy to give up rather than wait out the Retry-After")
+	}
+	if _, limited := p.rateLimitBackoff(); limited {
+		t.Errorf("expected a poll rate limit not to be published into the shared window")
+	}
+}
+
+// TestDestroyPublishesRateLimitFromDeleteRequestIntoSharedWindow verifies a
+// 429 on the delete request itself, not just the operation poll, is
+// recorded into the shared window, so a concurrent Create call can see it
+// too.
+func TestDestroyPublishesRateLimitFromDeleteRequestIntoSharedWindow(t *testing.T) {
+	defer gock.Off()
+
+	gock.New("https://compute.googleapis.com").
+		Delete("/compute/v1/projects/my-project/zones/us-central1-a/instances/my-instance").
+		Reply(429).
+		AddHeader("Retry-After", "30").
+		JSON(map[string]interface{}{
+			"error": map[string]interface{}{"code": 429, "message": "Too Many Requests"},
+		})
+
+	p := newDestroyTestProvider(t)
+
+	var rl *retryAfterError
+	if err := p.Destroy(context.Background(), destroyTestInstance); !errors.As(err, &rl) {
+		t.Fatalf("expected Destroy to return an error wrapping the rate limit, got %v", err)
+	}
+	if remaining, limited := p.rateLimitBackoff(); !limited || remaining < 20*time.Second {
+		t.Errorf("expected Destroy to publish the ~30s rate limit from the delete request into the shared window, got limited=%v remaining=%s", limited, remaining)
+	}
+}

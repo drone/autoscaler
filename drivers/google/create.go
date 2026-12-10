@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"math/rand"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/drone/autoscaler"
 	"github.com/drone/autoscaler/logger"
@@ -42,15 +44,190 @@ func (e *insertUnconfirmedError) Error() string {
 // Unwrap lets errors.Is/errors.As see through to the underlying error.
 func (e *insertUnconfirmedError) Unwrap() error { return e.Err }
 
-// Create provisions an instance. If createTimeout is set it bounds the whole
-// call: the insert, its operation poll and the follow-up get.
-func (p *provider) Create(ctx context.Context, opts autoscaler.InstanceCreateOpts) (*autoscaler.Instance, error) {
+// rateLimitBackoff reports the time left in the shared backoff window, if any.
+func (p *provider) rateLimitBackoff() (time.Duration, bool) {
+	p.rateLimit.mu.Lock()
+	defer p.rateLimit.mu.Unlock()
+	remaining := time.Until(p.rateLimit.until)
+	if remaining <= 0 {
+		return 0, false
+	}
+	return remaining, true
+}
+
+// recordRateLimit starts or extends the shared backoff window, clamped to
+// [minWindow, maxWindow]. It never shrinks it.
+func (p *provider) recordRateLimit(after time.Duration) {
+	after = p.rateLimit.clamp(after)
+	p.rateLimit.mu.Lock()
+	defer p.rateLimit.mu.Unlock()
+	until := time.Now().Add(after)
+	if until.After(p.rateLimit.until) {
+		p.rateLimit.until = until
+	}
+}
+
+// attemptInZone makes one createInZone attempt. If this attempt holds the turn
+// (waited), createInZone gives it up as soon as the insert request returns,
+// since only the insert counts against the write quota. The deferred release
+// covers every other path, including a panic.
+func (p *provider) attemptInZone(ctx context.Context, opts autoscaler.InstanceCreateOpts, zone, size, diskType string, waited bool) (*autoscaler.Instance, error) {
+	insertDone := func() {}
+	if waited {
+		var once sync.Once
+		insertDone = func() { once.Do(func() { p.rateLimit.turnSem().Release(1) }) }
+		defer insertDone()
+	}
+	// Bounds this attempt only, not the wait for a turn.
 	if p.createTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, p.createTimeout)
 		defer cancel()
 	}
+	return p.createInZone(ctx, opts, zone, size, diskType, insertDone)
+}
 
+// minAttemptTime is the least time that must remain to start an attempt after
+// a rate-limit wait, so the attempt isn't cut off mid-insert. It is 0 when no
+// createTimeout is set.
+func (p *provider) minAttemptTime() time.Duration {
+	if p.createTimeout <= 0 {
+		return 0
+	}
+	return p.createTimeout / 6
+}
+
+// waitUntilFits returns an error if waiting wait, then still having
+// minRemaining, would pass ctx's deadline. This gives a clear rate-limited
+// error instead of an opaque deadline exceeded.
+func waitUntilFits(ctx context.Context, wait, minRemaining time.Duration) error {
+	if deadline, ok := ctx.Deadline(); ok && time.Now().Add(wait+minRemaining).After(deadline) {
+		return fmt.Errorf("rate limited: waiting %s would leave less than %s of this call's remaining time (%s) - giving up rather than waiting into a deadline", wait, minRemaining, time.Until(deadline))
+	}
+	return nil
+}
+
+// waitForRateLimitTurn waits out the shared backoff window, then claims the
+// turn, queueing in order on a best-effort basis. It returns an error if ctx ends or the wait would leave less
+// than minAttemptTime.
+func (p *provider) waitForRateLimitTurn(ctx context.Context) error {
+	for {
+		if remaining, limited := p.rateLimitBackoff(); limited {
+			if err := waitUntilFits(ctx, remaining, p.minAttemptTime()); err != nil {
+				return err
+			}
+			if err := sleepOrDone(ctx, remaining); err != nil {
+				return err
+			}
+			continue // the window may have been extended while waiting
+		}
+		// Only one call attempts at a time while limited. The holder
+		// releases the turn once its insert returns (see attemptInZone).
+		if err := p.rateLimit.turnSem().Acquire(ctx, 1); err != nil {
+			return err
+		}
+		// The previous holder may have extended the window before releasing.
+		// If so, give the turn back and wait.
+		if _, limited := p.rateLimitBackoff(); limited {
+			p.rateLimit.turnSem().Release(1)
+			continue
+		}
+		return nil
+	}
+}
+
+// createSearch carries the state of one Create call.
+type createSearch struct {
+	p    *provider
+	opts autoscaler.InstanceCreateOpts
+
+	// rateLimitHitsWithoutWaiting counts consecutive hits taken without
+	// waiting for a turn (see rateLimitState.maxWaitRetries). A paced hit
+	// resets it.
+	rateLimitHitsWithoutWaiting int
+}
+
+// Create provisions an instance in a random zone. createTimeout, if set,
+// bounds each attempt (see attemptInZone); rate-limit waits are bounded only
+// by ctx.
+func (p *provider) Create(ctx context.Context, opts autoscaler.InstanceCreateOpts) (*autoscaler.Instance, error) {
+	s := &createSearch{p: p, opts: opts}
+
+	// select random zone from the list
+	zone := p.zones[rand.Intn(len(p.zones))]
+	return s.tryZone(ctx, zone, p.size, p.diskType)
+}
+
+// tryZone attempts size in zone, waiting out any rate limit first and
+// retrying after one.
+func (s *createSearch) tryZone(ctx context.Context, zone, size, diskType string) (*autoscaler.Instance, error) {
+	for {
+		waited, err := s.waitTurnIfLimited(ctx, zone, size)
+		if err != nil {
+			return nil, err
+		}
+
+		instance, err := s.p.attemptInZone(ctx, s.opts, zone, size, diskType, waited)
+		// An instance, even with an error, means the insert may have been
+		// accepted (see insertUnconfirmedError). Never retry it.
+		if instance != nil {
+			return instance, err
+		}
+
+		var rl *retryAfterError
+		if errors.As(err, &rl) {
+			if giveUpErr := s.noteRateLimitHit(ctx, zone, size, rl, waited); giveUpErr != nil {
+				return nil, giveUpErr
+			}
+			continue
+		}
+		return nil, err
+	}
+}
+
+// waitTurnIfLimited waits for a turn if a rate limit is in effect and reports
+// whether this attempt holds it.
+func (s *createSearch) waitTurnIfLimited(ctx context.Context, zone, size string) (waited bool, err error) {
+	if _, limited := s.p.rateLimitBackoff(); !limited {
+		return false, nil
+	}
+	logger.FromContext(ctx).
+		WithField("zone", zone).
+		WithField("size", size).
+		Infoln("rate limited, waiting for a turn to attempt")
+	if err := s.p.waitForRateLimitTurn(ctx); err != nil {
+		logger.FromContext(ctx).
+			WithField("zone", zone).
+			WithField("size", size).
+			WithError(err).
+			Infoln("rate limited, giving up while waiting for a turn")
+		return false, err
+	}
+	return true, nil
+}
+
+// noteRateLimitHit counts a hit that wasn't preceded by a wait and returns an
+// error once the cap is exceeded. A paced hit resets the count.
+func (s *createSearch) noteRateLimitHit(ctx context.Context, zone, size string, rl *retryAfterError, waited bool) error {
+	if waited {
+		s.rateLimitHitsWithoutWaiting = 0
+		return nil
+	}
+	s.rateLimitHitsWithoutWaiting++
+	if s.rateLimitHitsWithoutWaiting <= s.p.rateLimit.maxWaitRetries {
+		return nil
+	}
+	logger.FromContext(ctx).
+		WithField("zone", zone).
+		WithField("size", size).
+		WithField("hits", s.rateLimitHitsWithoutWaiting).
+		Infoln("rate limited, giving up - hit the limit too many times in a row without a chance to wait")
+	return fmt.Errorf("rate limited: hit the limit %d times in a row without waiting - giving up: %w", s.rateLimitHitsWithoutWaiting, rl)
+}
+
+// createInZone provisions one instance of size in zone. It calls insertDone as
+// soon as the insert request has returned, accepted or not.
+func (p *provider) createInZone(ctx context.Context, opts autoscaler.InstanceCreateOpts, zone, size, diskType string, insertDone func()) (*autoscaler.Instance, error) {
 	p.init.Do(func() {
 		p.setup(ctx)
 	})
@@ -63,13 +240,11 @@ func (p *provider) Create(ctx context.Context, opts autoscaler.InstanceCreateOpt
 
 	name := strings.ToLower(opts.Name)
 
-	// select random zone from the list
-	zone := p.zones[rand.Intn(len(p.zones))]
-
 	logger := logger.FromContext(ctx).
 		WithField("zone", zone).
 		WithField("image", p.image).
-		WithField("size", p.size).
+		WithField("size", size).
+		WithField("diskType", diskType).
 		WithField("name", opts.Name)
 
 	logger.Debugln("instance insert")
@@ -88,7 +263,7 @@ func (p *provider) Create(ctx context.Context, opts autoscaler.InstanceCreateOpt
 		Name:           name,
 		Zone:           fmt.Sprintf("projects/%s/zones/%s", p.project, zone),
 		MinCpuPlatform: "Automatic",
-		MachineType:    fmt.Sprintf("projects/%s/zones/%s/machineTypes/%s", p.project, zone, p.size),
+		MachineType:    fmt.Sprintf("projects/%s/zones/%s/machineTypes/%s", p.project, zone, size),
 		Metadata: &compute.Metadata{
 			Items: []*compute.MetadataItems{
 				{
@@ -109,7 +284,7 @@ func (p *provider) Create(ctx context.Context, opts autoscaler.InstanceCreateOpt
 				DeviceName: name,
 				InitializeParams: &compute.AttachedDiskInitializeParams{
 					SourceImage: fmt.Sprintf("https://www.googleapis.com/compute/v1/projects/%s", p.image),
-					DiskType:    fmt.Sprintf("projects/%s/zones/%s/diskTypes/%s", p.project, zone, p.diskType),
+					DiskType:    fmt.Sprintf("projects/%s/zones/%s/diskTypes/%s", p.project, zone, diskType),
 					DiskSizeGb:  p.diskSize,
 				},
 			},
@@ -176,6 +351,12 @@ func (p *provider) Create(ctx context.Context, opts autoscaler.InstanceCreateOpt
 		}
 		return err
 	})
+	// Record before giving up the turn so the next holder sees the window.
+	var rl *retryAfterError
+	if errors.As(err, &rl) {
+		p.recordRateLimit(rl.retryAfter)
+	}
+	insertDone()
 	if err != nil {
 		if possibleCreationHidden || !insertOutcomeKnown(err) {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -185,10 +366,14 @@ func (p *provider) Create(ctx context.Context, opts autoscaler.InstanceCreateOpt
 				logger.WithError(err).
 					Errorln("instance insert failed")
 			}
-			return p.unconfirmedInsert(opts, name, zone, err)
+			return p.unconfirmedInsert(opts, name, zone, size, err)
 		}
-		logger.WithError(err).
-			Errorln("instance insert failed")
+		// A rate limit is retried by the caller, which logs it once there
+		// instead of at Error on every attempt.
+		if rl == nil {
+			logger.WithError(err).
+				Errorln("instance insert failed")
+		}
 		return nil, err
 	}
 
@@ -205,7 +390,7 @@ func (p *provider) Create(ctx context.Context, opts autoscaler.InstanceCreateOpt
 			logger.WithError(err).
 				Errorln("instance insert operation failed")
 		}
-		return p.unconfirmedInsert(opts, name, zone, err)
+		return p.unconfirmedInsert(opts, name, zone, size, err)
 	}
 
 	logger.Debugln("instance insert operation complete")
@@ -224,7 +409,7 @@ func (p *provider) Create(ctx context.Context, opts autoscaler.InstanceCreateOpt
 			logger.WithError(err).
 				Errorln("cannot get instance details")
 		}
-		return p.unconfirmedInsert(opts, name, zone, err)
+		return p.unconfirmedInsert(opts, name, zone, size, err)
 	}
 	if resp == nil {
 		return nil, errors.New("instances.Get returned no details")
@@ -242,7 +427,7 @@ func (p *provider) Create(ctx context.Context, opts autoscaler.InstanceCreateOpt
 		Name:                opts.Name,
 		Image:               p.image,
 		Region:              zone,
-		Size:                p.size,
+		Size:                size,
 		Address:             address,
 		ServiceAccountEmail: p.serviceAccountEmail,
 		Scopes:              p.scopes,
@@ -271,7 +456,7 @@ func insertOutcomeKnown(err error) bool {
 // created, so err is returned as-is with no instance. Anything else is an
 // unknown outcome: return the instance's identity with an
 // *insertUnconfirmedError.
-func (p *provider) unconfirmedInsert(opts autoscaler.InstanceCreateOpts, name, zone string, err error) (*autoscaler.Instance, error) {
+func (p *provider) unconfirmedInsert(opts autoscaler.InstanceCreateOpts, name, zone, size string, err error) (*autoscaler.Instance, error) {
 	var opErr *operationError
 	if errors.As(err, &opErr) {
 		return nil, err
@@ -282,7 +467,7 @@ func (p *provider) unconfirmedInsert(opts autoscaler.InstanceCreateOpts, name, z
 		Name:                opts.Name,
 		Image:               p.image,
 		Region:              zone,
-		Size:                p.size,
+		Size:                size,
 		ServiceAccountEmail: p.serviceAccountEmail,
 		Scopes:              p.scopes,
 	}, &insertUnconfirmedError{Err: err}

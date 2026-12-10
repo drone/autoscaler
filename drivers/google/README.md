@@ -38,18 +38,29 @@ An operation that reaches `DONE` with an error is definitive: nothing was create
 
 Transient errors (408, 500, 502, 503, 504) are retried with a capped exponential backoff. A rate limit, either a 429 or a 403 with reason `rateLimitExceeded`, is retried after the server's `Retry-After` (10 seconds if it sends none).
 
+## Shared rate-limit coordination
+
+One provider serves every concurrent `Create` and `Destroy`, and a rate limit applies to the whole project or region, not to one call. So the provider keeps shared state, so that calls do not each rediscover the same limit:
+
+- A rate-limit response to an insert or a delete records a shared backoff window that honors the server's `Retry-After`, clamped to between 1 second and 1 minute.
+- A rate limit while polling an operation is a read-quota hit. That call waits it out itself, but it does not pause other calls' inserts.
+- While a window is active, `Create` calls queue for a turn, roughly in order, and only one inserts at a time. The turn is released as soon as the insert request returns, so it is not held while the operation is polled.
+- A call does not start a wait that would outlast its caller's deadline (or leave too little time for the attempt that follows). It gives up with a clear "rate limited" error instead of timing out opaquely. Otherwise, waiting is bounded only by that deadline, which is the engine's one hour unless a create timeout is set per attempt.
+- A rate-limited poll is retried until the caller's deadline, waiting at least 1 second each time. Giving up earlier on an accepted insert could leave a running instance behind. Five consecutive insert rate limits that arrive without a wait in between make `Create` give up.
+- `Destroy` publishes its rate-limit hits into the window but is never paced by it.
+
 ## Timeouts
 
-- **Create** (`DRONE_GOOGLE_SERVER_CREATE_TIMEOUT`): when set, bounds the whole call, from the insert through its operation poll and the follow-up read. It is unset by default, so `Create` adds no deadline of its own and is bounded only by the deadline the autoscaler engine already gives it (one hour). A value of zero or less also means no limit.
+- **Create** (`DRONE_GOOGLE_SERVER_CREATE_TIMEOUT`): when set, bounds one attempt, from the insert through its operation poll and the follow-up read. Time spent waiting for a rate-limit turn is not part of the attempt. It is unset by default, so `Create` adds no deadline of its own and is bounded only by the deadline the autoscaler engine already gives it (one hour). A value of zero or less also means no limit.
 - **Destroy**: bounded to 15 minutes, covering both the delete request and waiting for the delete operation.
 
-Setting a create timeout is only recommended when the reaper is enabled (`DRONE_REAPER_ENABLED`) and/or another automated process cleans up stray instances. A timeout that fires after Google accepted the insert leaves an instance that may still come up. The reaper (see below) is what destroys it. Without the reaper or some other cleanup, that VM keeps running untracked. Also choose a value above what a slow-but-successful creation takes, because a value that is too low turns working creations into failures. The timeout also covers the one-time default firewall rule setup that the first `Create` performs.
+Setting a create timeout is only recommended when the reaper is enabled (`DRONE_REAPER_ENABLED`) and/or another automated process cleans up stray instances. A timeout that fires after Google accepted the insert leaves an instance that may still come up. That includes an attempt whose operation polls stay rate limited until the timeout. The reaper (see below) is what destroys it. Without the reaper or some other cleanup, that VM keeps running untracked. Also choose a value above what a slow-but-successful creation takes, because a value that is too low turns working creations into failures. The timeout also covers the one-time default firewall rule setup that the first `Create` performs.
 
 ## Unconfirmed inserts
 
 Once Google may have accepted an insert, the instance may exist even if `Create` cannot confirm it. This happens when:
 - the insert gets no definitive answer from Google: the request times out or is cancelled, fails at the network level, or keeps returning a transient status (408, 500, 502, 503, 504) through every retry;
-- the operation poll gives up, or the timeout elapses while polling;
+- the deadline passes while polling the operation, including while it is rate limited;
 - the follow-up read fails or times out.
 
 A definitive answer from Google, such as a stockout, quota error, rate limit or conflict, is not in this group: nothing was created. An insert that was never sent, because the context had already expired, is also not in this group. In the cases above `Create`:
@@ -69,3 +80,4 @@ The engine records the server as errored along with its ID, and the reaper (`DRO
 - A slow response, where a deadline (the create timeout, if set) elapsed before the insert finished, logs at Warn.
 - A failed insert operation, a failed read-back, and a failed delete operation log at Error.
 - A delete that was accepted but could not be confirmed logs at Warn.
+- Waiting for a rate-limit turn, and giving up on one, log at Info.

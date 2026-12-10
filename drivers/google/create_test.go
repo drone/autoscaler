@@ -1205,12 +1205,11 @@ func TestCreateWaitsItsTurnWhenAlreadyRateLimitedAtStart(t *testing.T) {
 	}
 }
 
-// TestCreateReturnsInstanceOnPollRateLimitGiveUp verifies that when an
-// accepted Insert's operation poll exhausts its rate-limit retries, Create
-// neither re-inserts the name (the error wraps a rate limit, which is
-// otherwise retried) nor drops the VM: it returns the instance's identity
-// with the error, so the reaper can destroy it.
-func TestCreateReturnsInstanceOnPollRateLimitGiveUp(t *testing.T) {
+// TestCreateReturnsInstanceWhenRateLimitedPollOutlastsDeadline verifies that
+// when an accepted Insert's operation poll stays rate limited until ctx ends,
+// Create neither re-inserts the name nor drops the VM: it returns the
+// instance's identity with the error, so the reaper can destroy it.
+func TestCreateReturnsInstanceWhenRateLimitedPollOutlastsDeadline(t *testing.T) {
 	defer gock.Off()
 
 	mockAcceptedInsert()
@@ -1227,10 +1226,9 @@ func TestCreateReturnsInstanceOnPollRateLimitGiveUp(t *testing.T) {
 			},
 		})
 
-	// The initial poll plus one retry, then give up - exactly this many.
 	gock.New("https://compute.googleapis.com").
 		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
-		Times(2).
+		Persist().
 		Reply(429).
 		AddHeader("Retry-After", "0").
 		JSON(map[string]interface{}{
@@ -1238,18 +1236,15 @@ func TestCreateReturnsInstanceOnPollRateLimitGiveUp(t *testing.T) {
 		})
 
 	p := newCreateTestProvider(t)
-	p.rateLimit.maxOperationRetries = 1
 	p.rateLimit.minWindow = time.Millisecond
 
-	instance, err := p.Create(context.Background(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	instance, err := p.Create(ctx, autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
 
 	var unconfirmed *insertUnconfirmedError
 	if !errors.As(err, &unconfirmed) {
 		t.Fatalf("expected an *insertUnconfirmedError, got %v", err)
-	}
-	var rl *retryAfterError
-	if !errors.As(err, &rl) {
-		t.Errorf("expected the error to still wrap the rate limit, got %v", err)
 	}
 	if instance == nil || instance.ID != "agent-807jvfwj" {
 		t.Fatalf("expected the accepted instance to be returned, got %+v", instance)

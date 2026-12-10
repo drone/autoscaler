@@ -301,11 +301,10 @@ func TestDestroyTimeoutAppliesToTheDeleteRequestItself(t *testing.T) {
 	}
 }
 
-// TestDestroyRateLimitedPollGivesUpAfterMaxRetries verifies that a delete
-// whose operation poll is rate limited past maxOperationRetries returns an
-// error wrapping the rate limit, leaving the server for the reaper to
-// retry.
-func TestDestroyRateLimitedPollGivesUpAfterMaxRetries(t *testing.T) {
+// TestDestroyRateLimitedPollIsBoundedByDestroyTimeout verifies that a delete
+// whose operation poll stays rate limited keeps polling until destroyTimeout,
+// then returns an error, leaving the server for the reaper to retry.
+func TestDestroyRateLimitedPollIsBoundedByDestroyTimeout(t *testing.T) {
 	defer gock.Off()
 
 	gock.New("https://compute.googleapis.com").
@@ -313,10 +312,9 @@ func TestDestroyRateLimitedPollGivesUpAfterMaxRetries(t *testing.T) {
 		Reply(200).
 		BodyString(`{ "name": "operation-name" }`)
 
-	// The initial poll plus one retry, then give up - exactly this many.
 	gock.New("https://compute.googleapis.com").
 		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/operation-name").
-		Times(2).
+		Persist().
 		Reply(429).
 		AddHeader("Retry-After", "0").
 		JSON(map[string]interface{}{
@@ -324,16 +322,15 @@ func TestDestroyRateLimitedPollGivesUpAfterMaxRetries(t *testing.T) {
 		})
 
 	p := newDestroyTestProvider(t)
-	p.rateLimit.maxOperationRetries = 1
+	p.destroyTimeout = 100 * time.Millisecond
 	p.rateLimit.minWindow = time.Millisecond
 
-	err := p.Destroy(context.Background(), destroyTestInstance)
-	var rl *retryAfterError
-	if !errors.As(err, &rl) {
-		t.Fatalf("expected the give-up error to wrap the rate limit, got %v", err)
+	start := time.Now()
+	if err := p.Destroy(context.Background(), destroyTestInstance); err == nil {
+		t.Fatalf("expected an error once destroyTimeout elapses")
 	}
-	if !gock.IsDone() {
-		t.Errorf("expected exactly the initial poll plus one retry")
+	if elapsed := time.Since(start); elapsed < 50*time.Millisecond || elapsed > time.Second {
+		t.Errorf("expected polling to continue until near destroyTimeout (100ms), took %s", elapsed)
 	}
 }
 

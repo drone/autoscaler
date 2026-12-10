@@ -34,10 +34,6 @@ type rateLimitState struct {
 	minWindow time.Duration
 	maxWindow time.Duration
 
-	// maxOperationRetries bounds rate-limit retries while polling one
-	// operation. The reaper's Destroy has no deadline of its own.
-	maxOperationRetries int
-
 	// maxWaitRetries bounds consecutive rate-limit hits in one Create that
 	// arrive without an intervening wait, so a zero Retry-After can't cause a
 	// tight loop.
@@ -70,9 +66,6 @@ func (r *rateLimitState) init() {
 	}
 	if r.maxWindow == 0 {
 		r.maxWindow = time.Minute
-	}
-	if r.maxOperationRetries == 0 {
-		r.maxOperationRetries = 5
 	}
 	if r.maxWaitRetries == 0 {
 		r.maxWaitRetries = 5

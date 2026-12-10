@@ -46,7 +46,7 @@ One provider serves every concurrent `Create` and `Destroy`, and a rate limit ap
 - A rate limit while polling an operation is a read-quota hit. That call waits it out itself, but it does not pause other calls' inserts.
 - While a window is active, `Create` calls queue for a turn, roughly in order, and only one inserts at a time. The turn is released as soon as the insert request returns, so it is not held while the operation is polled.
 - A call does not start a wait that would outlast its caller's deadline (or leave too little time for the attempt that follows). It gives up with a clear "rate limited" error instead of timing out opaquely. Otherwise, waiting is bounded only by that deadline, which is the engine's one hour unless a create timeout is set per attempt.
-- Five consecutive rate-limited polls of one operation, with no successful poll between them, make that call give up. A successful poll resets the count. Five consecutive insert rate limits that arrive without a wait in between also make `Create` give up.
+- A rate-limited poll is retried until the caller's deadline, waiting at least 1 second each time. Giving up earlier on an accepted insert could leave a running instance behind. Five consecutive insert rate limits that arrive without a wait in between make `Create` give up.
 - `Destroy` publishes its rate-limit hits into the window but is never paced by it.
 
 ## Timeouts
@@ -60,7 +60,7 @@ Setting a create timeout is only recommended when the reaper is enabled (`DRONE_
 
 Once Google may have accepted an insert, the instance may exist even if `Create` cannot confirm it. This happens when:
 - the insert gets no definitive answer from Google: the request times out or is cancelled, fails at the network level, or keeps returning a transient status (408, 500, 502, 503, 504) through every retry;
-- the operation poll gives up, or the timeout elapses while polling;
+- the deadline passes while polling the operation, including while it is rate limited;
 - the follow-up read fails or times out.
 
 A definitive answer from Google, such as a stockout, quota error, rate limit or conflict, is not in this group: nothing was created. An insert that was never sent, because the context had already expired, is also not in this group. In the cases above `Create`:

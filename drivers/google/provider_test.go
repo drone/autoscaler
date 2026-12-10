@@ -458,65 +458,37 @@ func TestWaitOperationDoesNotRecordRateLimit(t *testing.T) {
 	}
 }
 
-// TestWaitOperationGivesUpAfterMaxOperationRateLimitRetries verifies that
-// waitOperation doesn't retry a rate limit forever: once
-// rateLimitState.maxOperationRetries is exhausted, it gives up instead of
-// polling indefinitely.
-func TestWaitOperationGivesUpAfterMaxOperationRateLimitRetries(t *testing.T) {
+// TestWaitOperationRateLimitIsBoundedByDeadline verifies that a poll that
+// keeps getting rate limited is retried until ctx ends, not given up after a
+// fixed count, and that none of it is recorded in the shared insert window.
+func TestWaitOperationRateLimitIsBoundedByDeadline(t *testing.T) {
 	defer gock.Off()
 
-	const maxRetries = 2
-
-	// The initial attempt plus maxRetries retries, all 429s - exactly this
-	// many, so gock.IsDone() below proves waitOperation stopped retrying
-	// instead of polling indefinitely. Retry-After is 0 for all but the
-	// final (give-up) hit, so the retries' own sleeps stay instant; the
-	// final hit gets a real window so the assertion below can tell it was
-	// actually recorded, not left over from an earlier hit's already-expired
-	// one.
 	gock.New("https://compute.googleapis.com").
 		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/op-123").
-		Times(maxRetries).
+		Persist().
 		Reply(429).
 		AddHeader("Retry-After", "0").
 		JSON(map[string]interface{}{
-			"error": map[string]interface{}{
-				"code":    429,
-				"message": "Too Many Requests",
-			},
+			"error": map[string]interface{}{"code": 429, "message": "Too Many Requests"},
 		})
 
-	gock.New("https://compute.googleapis.com").
-		Get("/compute/v1/projects/my-project/zones/us-central1-a/operations/op-123").
-		Reply(429).
-		AddHeader("Retry-After", "30").
-		JSON(map[string]interface{}{
-			"error": map[string]interface{}{
-				"code":    429,
-				"message": "Too Many Requests",
-			},
-		})
-
-	v, err := New(
-		WithClient(http.DefaultClient),
-		WithProject("my-project"),
-		WithRateLimit(1000),
-	)
+	v, err := New(WithClient(http.DefaultClient), WithProject("my-project"), WithRateLimit(1000))
 	if err != nil {
-		t.Error(err)
-		return
+		t.Fatal(err)
 	}
 	p := v.(*provider)
 	p.init.Do(func() {})
-	p.rateLimit.maxOperationRetries = maxRetries
 	p.rateLimit.minWindow = time.Millisecond
 
-	err = p.waitZoneOperation(context.Background(), "op-123", "us-central1-a")
-	if err == nil {
-		t.Fatalf("expected waitZoneOperation to give up and return an error")
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := p.waitZoneOperation(ctx, "op-123", "us-central1-a"); err == nil {
+		t.Fatalf("expected waitZoneOperation to return an error once ctx ends")
 	}
-	if !gock.IsDone() {
-		t.Errorf("expected exactly maxRetries+1 attempts, got a different count")
+	if elapsed := time.Since(start); elapsed < 50*time.Millisecond || elapsed > time.Second {
+		t.Errorf("expected polling to continue until near the 100ms deadline, took %s", elapsed)
 	}
 	if _, limited := p.rateLimitBackoff(); limited {
 		t.Errorf("expected poll rate limits not to be recorded in the shared insert window")
@@ -910,10 +882,9 @@ func TestMinAttemptTimeWithoutCreateTimeout(t *testing.T) {
 	}
 }
 
-// TestWaitOperationResetsRateLimitCountOnSuccessfulPoll verifies the give-up
-// cap counts consecutive rate limits: scattered ones, separated by successful
-// polls, never add up.
-func TestWaitOperationResetsRateLimitCountOnSuccessfulPoll(t *testing.T) {
+// TestWaitOperationPollsThroughRateLimits verifies that rate-limited polls,
+// mixed with ordinary RUNNING ones, are waited out until the operation is DONE.
+func TestWaitOperationPollsThroughRateLimits(t *testing.T) {
 	defer gock.Off()
 
 	op := "/compute/v1/projects/my-project/zones/us-central1-a/operations/op-123"
@@ -936,11 +907,10 @@ func TestWaitOperationResetsRateLimitCountOnSuccessfulPoll(t *testing.T) {
 	}
 	p := v.(*provider)
 	p.init.Do(func() {})
-	p.rateLimit.maxOperationRetries = 1
 	p.rateLimit.minWindow = time.Millisecond
 
 	if err := p.waitZoneOperation(context.Background(), "op-123", "us-central1-a"); err != nil {
-		t.Fatalf("expected two non-consecutive rate limits to be tolerated with a cap of 1, got %v", err)
+		t.Fatalf("expected the rate-limited polls to be waited out, got %v", err)
 	}
 	if !gock.IsDone() {
 		t.Errorf("expected every mocked poll to be consumed")

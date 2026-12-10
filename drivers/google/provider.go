@@ -163,24 +163,20 @@ func (e *operationError) Error() string {
 // waitOperation polls a compute operation until it is DONE, returning its
 // error (if any) only then, or until ctx ends. get performs one poll; label
 // names the operation in logs. A rate limit here is a read-quota hit, so it is
-// waited out locally and not recorded in the shared insert window. After
-// maxOperationRetries consecutive rate limits it gives up.
+// waited out locally and not recorded in the shared insert window. Each wait
+// lasts at least minWindow, and only ctx bounds how many there are: giving up
+// early on an accepted insert could strand a running instance.
 func (p *provider) waitOperation(ctx context.Context, label string, get func() (*compute.Operation, error)) error {
-	rateLimitHits := 0
 	for {
 		op, err := get()
 		if err != nil {
 			var rl *retryAfterError
 			if errors.As(err, &rl) {
-				rateLimitHits++
-				if rateLimitHits > p.rateLimit.maxOperationRetries {
-					logger.FromContext(ctx).
-						WithField("operation", label).
-						WithField("hits", rateLimitHits).
-						Infoln("rate limited, giving up on this operation - hit the limit too many times in a row")
-					return fmt.Errorf("rate limited: hit the limit %d times in a row polling %s - giving up: %w", rateLimitHits, label, rl)
-				}
 				wait := p.rateLimit.clamp(rl.retryAfter)
+				logger.FromContext(ctx).
+					WithField("operation", label).
+					WithField("wait", wait).
+					Debugln("rate limited polling the operation - waiting")
 				if err := waitUntilFits(ctx, wait, 0); err != nil {
 					return err
 				}
@@ -191,7 +187,6 @@ func (p *provider) waitOperation(ctx context.Context, label string, get func() (
 			}
 			return err
 		}
-		rateLimitHits = 0
 
 		// Only act on the outcome once the operation is DONE: an operation
 		// can report its error while still RUNNING. A failed instance insert

@@ -73,9 +73,7 @@ type provider struct {
 	// server's Retry-After instead).
 	maxTransientDelay time.Duration
 
-	// rateLimit is the shared rate-limit backoff window and turn-claim
-	// state coordinated across every concurrent Create and Destroy call
-	// against this provider. See ratelimit.go for more information.
+	// rateLimit is the shared rate-limit state. See ratelimit.go.
 	rateLimit rateLimitState
 
 	service *compute.Service
@@ -164,14 +162,8 @@ func (e *operationError) Error() string {
 
 // waitOperation polls a compute operation until it is DONE, returning its
 // error (if any) only then, or until ctx ends. get performs one poll; label
-// names the operation in logs. It is shared by waitZoneOperation and
-// waitGlobalOperation, which differ only in the API call they make.
-//
-// A rate limit hit here is recorded into the shared window (see
-// recordRateLimit), but this function does not itself wait for or claim a
-// turn via waitForRateLimitTurn - that's left to the caller. It gives up
-// after maxOperationRetries consecutive rate limits, since some callers (the
-// reaper's Destroy path) pass a ctx with no deadline of their own.
+// names the operation in logs. Rate limits are recorded in the shared window
+// and capped at maxOperationRetries.
 func (p *provider) waitOperation(ctx context.Context, label string, get func() (*compute.Operation, error)) error {
 	rateLimitHits := 0
 	for {
@@ -180,9 +172,7 @@ func (p *provider) waitOperation(ctx context.Context, label string, get func() (
 			var rl *retryAfterError
 			if errors.As(err, &rl) {
 				rateLimitHits++
-				// Recorded before sleeping, so the shared window is already
-				// extended by the time another goroutine can observe it as
-				// clear (same ordering rationale as attemptInZone).
+				// Record before sleeping so the shared window is already extended.
 				p.recordRateLimit(rl.retryAfter)
 				if rateLimitHits > p.rateLimit.maxOperationRetries {
 					logger.FromContext(ctx).

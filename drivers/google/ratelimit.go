@@ -15,12 +15,22 @@ import (
 // and Destroy on one provider. Both publish into it; only Create reads it to
 // pace itself.
 type rateLimitState struct {
-	// mu guards until. It is separate from turn because a turn is held for a
-	// whole attempt while mu is held only briefly.
+	// mu guards until, recovering and pending. It is separate from turn
+	// because a turn is held for a whole attempt while mu is held only
+	// briefly.
 	mu sync.Mutex
 	// until is when the most recent rate limit expires. While it is in the
 	// future, Create calls wait instead of rediscovering the limit.
 	until time.Time
+	// recovering is set by every recorded rate limit and stays set after the
+	// window expires, until a turn holder finishes its insert with nobody
+	// queued behind it. Like a circuit breaker's half-open state, it keeps
+	// new Create calls queueing for a turn rather than inserting beside the
+	// recovery insert.
+	recovering bool
+	// pending counts Create calls waiting for the turn, including while they
+	// wait out the window. It excludes the holder.
+	pending int
 
 	// turn is a weight-1 semaphore: the holder makes the next insert. Use
 	// turnSem, which constructs it on first use.

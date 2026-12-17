@@ -55,8 +55,29 @@ func (p *provider) rateLimitBackoff() (time.Duration, bool) {
 	return remaining, true
 }
 
+// rateLimited reports whether Create calls must queue for a turn: the window
+// is active, or it has expired but recovery is not finished (see
+// rateLimitState.recovering).
+func (p *provider) rateLimited() bool {
+	p.rateLimit.mu.Lock()
+	defer p.rateLimit.mu.Unlock()
+	return p.rateLimit.recovering || time.Now().Before(p.rateLimit.until)
+}
+
+// releaseTurn gives up the turn. If nobody is queued behind it and the window
+// has expired, recovery is over and Create calls insert concurrently again.
+// The caller must record any rate limit from its insert first.
+func (p *provider) releaseTurn() {
+	p.rateLimit.mu.Lock()
+	if p.rateLimit.pending == 0 && !time.Now().Before(p.rateLimit.until) {
+		p.rateLimit.recovering = false
+	}
+	p.rateLimit.mu.Unlock()
+	p.rateLimit.turnSem().Release(1)
+}
+
 // recordRateLimit starts or extends the shared backoff window, clamped to
-// [minWindow, maxWindow]. It never shrinks it.
+// [minWindow, maxWindow], and enters recovery. It never shrinks the window.
 func (p *provider) recordRateLimit(after time.Duration) {
 	after = p.rateLimit.clamp(after)
 	p.rateLimit.mu.Lock()
@@ -65,6 +86,7 @@ func (p *provider) recordRateLimit(after time.Duration) {
 	if until.After(p.rateLimit.until) {
 		p.rateLimit.until = until
 	}
+	p.rateLimit.recovering = true
 }
 
 // attemptInZone makes one createInZone attempt. If this attempt holds the turn
@@ -75,7 +97,7 @@ func (p *provider) attemptInZone(ctx context.Context, opts autoscaler.InstanceCr
 	insertDone := func() {}
 	if waited {
 		var once sync.Once
-		insertDone = func() { once.Do(func() { p.rateLimit.turnSem().Release(1) }) }
+		insertDone = func() { once.Do(p.releaseTurn) }
 		defer insertDone()
 	}
 	// Bounds this attempt only, not the wait for a turn.
@@ -107,13 +129,40 @@ func waitUntilFits(ctx context.Context, wait, minRemaining time.Duration) error 
 	return nil
 }
 
+// errNoTimeForTurn is returned when no turn became available early enough to
+// leave minAttemptTime for the insert.
+func errNoTimeForTurn(ctx context.Context, minRemaining time.Duration) error {
+	deadline, _ := ctx.Deadline()
+	return fmt.Errorf("rate limited: no turn to attempt came available with at least %s of this call's remaining time (%s) - giving up rather than inserting into a deadline", minRemaining, time.Until(deadline))
+}
+
 // waitForRateLimitTurn waits out the shared backoff window, then claims the
-// turn, queueing in order on a best-effort basis. It returns an error if ctx ends or the wait would leave less
-// than minAttemptTime.
+// turn, queueing in order on a best-effort basis. It returns an error if ctx
+// ends or if no turn is available early enough to leave minAttemptTime. The
+// caller releases the turn with releaseTurn.
 func (p *provider) waitForRateLimitTurn(ctx context.Context) error {
+	p.rateLimit.mu.Lock()
+	p.rateLimit.pending++
+	p.rateLimit.mu.Unlock()
+	defer func() {
+		p.rateLimit.mu.Lock()
+		p.rateLimit.pending--
+		p.rateLimit.mu.Unlock()
+	}()
+
+	minAttempt := p.minAttemptTime()
+	// Bounds the wait for the turn so it leaves minAttempt, so a call queued
+	// behind a slow holder gives up instead of starting an attempt that
+	// can't finish.
+	acquireCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok && minAttempt > 0 {
+		var cancel context.CancelFunc
+		acquireCtx, cancel = context.WithDeadline(ctx, deadline.Add(-minAttempt))
+		defer cancel()
+	}
 	for {
 		if remaining, limited := p.rateLimitBackoff(); limited {
-			if err := waitUntilFits(ctx, remaining, p.minAttemptTime()); err != nil {
+			if err := waitUntilFits(ctx, remaining, minAttempt); err != nil {
 				return err
 			}
 			if err := sleepOrDone(ctx, remaining); err != nil {
@@ -121,13 +170,22 @@ func (p *provider) waitForRateLimitTurn(ctx context.Context) error {
 			}
 			continue // the window may have been extended while waiting
 		}
+
 		// Only one call attempts at a time while limited. The holder
 		// releases the turn once its insert returns (see attemptInZone).
-		if err := p.rateLimit.turnSem().Acquire(ctx, 1); err != nil {
+		if err := p.rateLimit.turnSem().Acquire(acquireCtx, 1); err != nil {
+			if ctx.Err() == nil {
+				return errNoTimeForTurn(ctx, minAttempt)
+			}
 			return err
 		}
-		// The previous holder may have extended the window before releasing.
-		// If so, give the turn back and wait.
+		// The budget may have run down while queued, or the previous holder
+		// may have extended the window before releasing. Give the turn back
+		// in either case.
+		if err := waitUntilFits(ctx, 0, minAttempt); err != nil {
+			p.rateLimit.turnSem().Release(1)
+			return errNoTimeForTurn(ctx, minAttempt)
+		}
 		if _, limited := p.rateLimitBackoff(); limited {
 			p.rateLimit.turnSem().Release(1)
 			continue
@@ -188,7 +246,7 @@ func (s *createSearch) tryZone(ctx context.Context, zone, size, diskType string)
 // waitTurnIfLimited waits for a turn if a rate limit is in effect and reports
 // whether this attempt holds it.
 func (s *createSearch) waitTurnIfLimited(ctx context.Context, zone, size string) (waited bool, err error) {
-	if _, limited := s.p.rateLimitBackoff(); !limited {
+	if !s.p.rateLimited() {
 		return false, nil
 	}
 	logger.FromContext(ctx).

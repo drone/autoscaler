@@ -945,3 +945,125 @@ func TestZeroValueProviderRateLimitTurn(t *testing.T) {
 	}
 	p.rateLimit.turnSem().Release(1)
 }
+
+// TestRecoveryKeepsArrivalsQueuedAfterWindowExpires verifies that once the
+// window has expired but the recovery insert is still in flight, a new Create
+// queues for the turn instead of inserting beside it, and that recovery ends
+// once the holder finishes with nobody queued.
+func TestRecoveryKeepsArrivalsQueuedAfterWindowExpires(t *testing.T) {
+	v, err := New(WithClient(http.DefaultClient))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := v.(*provider)
+	p.rateLimit.minWindow = time.Millisecond
+
+	if p.rateLimited() {
+		t.Fatal("expected a healthy provider to not be rate limited")
+	}
+
+	p.recordRateLimit(time.Millisecond)
+	if err := p.waitForRateLimitTurn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond) // the window expires; the holder is still inserting
+	if _, limited := p.rateLimitBackoff(); limited {
+		t.Fatal("expected the window to have expired")
+	}
+	if !p.rateLimited() {
+		t.Fatal("expected arrivals to stay on the recovery path while the recovery insert is in flight")
+	}
+
+	// A new arrival waits behind the holder.
+	claimed := make(chan error, 1)
+	go func() { claimed <- p.waitForRateLimitTurn(context.Background()) }()
+	select {
+	case err := <-claimed:
+		t.Fatalf("expected the arrival to queue behind the holder, got %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	// The holder finishing with someone queued does not end recovery.
+	p.releaseTurn()
+	if err := <-claimed; err != nil {
+		t.Fatal(err)
+	}
+	if !p.rateLimited() {
+		t.Fatal("expected recovery to continue while the queued call holds the turn")
+	}
+
+	// The last holder finishing with nobody queued ends it.
+	p.releaseTurn()
+	if p.rateLimited() {
+		t.Fatal("expected concurrent inserts to resume once the queue drained")
+	}
+}
+
+// TestRecoveryContinuesWhenHolderIsRateLimitedAgain verifies that a holder
+// whose insert is rate limited extends recovery rather than ending it.
+func TestRecoveryContinuesWhenHolderIsRateLimitedAgain(t *testing.T) {
+	v, err := New(WithClient(http.DefaultClient))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := v.(*provider)
+	p.recordRateLimit(time.Millisecond)
+	if err := p.waitForRateLimitTurn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p.recordRateLimit(time.Hour) // the recovery insert is limited too
+	p.releaseTurn()
+	if !p.rateLimited() {
+		t.Fatal("expected to still be rate limited")
+	}
+}
+
+// TestWaitForRateLimitTurnLeavesMinAttemptWhileQueued verifies that the wait
+// for the turn is bounded so it leaves the minimum attempt time, and that the
+// holder keeps its turn.
+func TestWaitForRateLimitTurnLeavesMinAttemptWhileQueued(t *testing.T) {
+	v, err := New(WithClient(http.DefaultClient), WithCreateTimeout(600*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := v.(*provider) // minAttemptTime is 100ms
+	p.rateLimit.turnSem().Acquire(context.Background(), 1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err = p.waitForRateLimitTurn(ctx)
+	if err == nil || !strings.Contains(err.Error(), "rate limited") {
+		t.Fatalf("expected a rate limited error, got %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Errorf("expected to give up before the caller's deadline, ctx err: %v", ctx.Err())
+	}
+	if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+		t.Errorf("expected to give up about 100ms before the deadline, took %s", elapsed)
+	}
+	if !p.rateLimitTurnHeld() {
+		t.Error("expected the holder to keep the turn")
+	}
+}
+
+// TestWaitForRateLimitTurnRechecksBudgetAfterAcquiring verifies that a turn
+// acquired with too little time left is released without an attempt.
+func TestWaitForRateLimitTurnRechecksBudgetAfterAcquiring(t *testing.T) {
+	v, err := New(WithClient(http.DefaultClient), WithCreateTimeout(600*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := v.(*provider)
+
+	// Less than the 100ms minimum attempt remains, and the turn is free.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err = p.waitForRateLimitTurn(ctx)
+	if err == nil || !strings.Contains(err.Error(), "rate limited") {
+		t.Fatalf("expected a rate limited error, got %v", err)
+	}
+	if p.rateLimitTurnHeld() {
+		t.Error("expected the unused turn to be released")
+	}
+}

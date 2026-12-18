@@ -453,7 +453,7 @@ func TestWaitOperationDoesNotRecordRateLimit(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected waitZoneOperation to give up rather than wait past its deadline")
 	}
-	if _, limited := p.rateLimitBackoff(); limited {
+	if _, limited := p.rateLimitBackoff(testZone); limited {
 		t.Errorf("expected an operation-poll rate limit not to be recorded in the shared insert window")
 	}
 }
@@ -490,7 +490,7 @@ func TestWaitOperationRateLimitIsBoundedByDeadline(t *testing.T) {
 	if elapsed := time.Since(start); elapsed < 50*time.Millisecond || elapsed > time.Second {
 		t.Errorf("expected polling to continue until near the 100ms deadline, took %s", elapsed)
 	}
-	if _, limited := p.rateLimitBackoff(); limited {
+	if _, limited := p.rateLimitBackoff(testZone); limited {
 		t.Errorf("expected poll rate limits not to be recorded in the shared insert window")
 	}
 }
@@ -503,13 +503,13 @@ func TestRateLimitBackoff(t *testing.T) {
 	}
 	p := v.(*provider)
 
-	if _, limited := p.rateLimitBackoff(); limited {
+	if _, limited := p.rateLimitBackoff(testZone); limited {
 		t.Errorf("expected no backoff in effect before any recordRateLimit call")
 	}
 
-	p.recordRateLimit(time.Minute)
+	p.recordRateLimit(testZone, time.Minute)
 
-	remaining, limited := p.rateLimitBackoff()
+	remaining, limited := p.rateLimitBackoff(testZone)
 	if !limited {
 		t.Fatalf("expected a backoff to be in effect right after recordRateLimit")
 	}
@@ -526,10 +526,10 @@ func TestRateLimitBackoffDoesNotShrink(t *testing.T) {
 	}
 	p := v.(*provider)
 
-	p.recordRateLimit(time.Minute)
-	p.recordRateLimit(time.Millisecond) // shorter - should not shrink the window
+	p.recordRateLimit(testZone, time.Minute)
+	p.recordRateLimit(testZone, time.Millisecond) // shorter - should not shrink the window
 
-	remaining, limited := p.rateLimitBackoff()
+	remaining, limited := p.rateLimitBackoff(testZone)
 	if !limited {
 		t.Fatalf("expected the backoff to still be in effect")
 	}
@@ -547,10 +547,10 @@ func TestRateLimitBackoffExpires(t *testing.T) {
 	p := v.(*provider)
 
 	p.rateLimit.minWindow = 0
-	p.recordRateLimit(time.Millisecond)
+	p.recordRateLimit(testZone, time.Millisecond)
 	time.Sleep(10 * time.Millisecond)
 
-	if _, limited := p.rateLimitBackoff(); limited {
+	if _, limited := p.rateLimitBackoff(testZone); limited {
 		t.Errorf("expected the backoff to have expired")
 	}
 }
@@ -573,15 +573,19 @@ func TestRateLimitTrackingIsRaceFree(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			p.recordRateLimit(time.Millisecond)
+			p.recordRateLimit(testZone, time.Millisecond)
 		}()
 		go func() {
 			defer wg.Done()
-			p.rateLimitBackoff()
+			p.rateLimitBackoff(testZone)
 		}()
 	}
 	wg.Wait()
 }
+
+// testZone is the zone the rate-limit tests use. The default zone is in the
+// same region.
+const testZone = "us-central1-a"
 
 // rateLimitTurnHeld reports whether the shared rate-limit turn is
 // currently claimed, without claiming it itself - rateLimit.turn is a
@@ -589,8 +593,8 @@ func TestRateLimitTrackingIsRaceFree(t *testing.T) {
 // waitForRateLimitTurn in create.go), so tests can't just read a bool;
 // TryAcquire then immediately release to peek without side effects.
 func (p *provider) rateLimitTurnHeld() bool {
-	if p.rateLimit.turnSem().TryAcquire(1) {
-		p.rateLimit.turnSem().Release(1)
+	if p.rateLimit.region(testZone).turnSem().TryAcquire(1) {
+		p.rateLimit.region(testZone).turnSem().Release(1)
 		return false
 	}
 	return true
@@ -608,7 +612,7 @@ func TestWaitForRateLimitTurnClaimsImmediatelyWhenClear(t *testing.T) {
 	p := v.(*provider)
 
 	start := time.Now()
-	if err := p.waitForRateLimitTurn(context.Background()); err != nil {
+	if err := p.waitForRateLimitTurn(context.Background(), testZone); err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
@@ -628,10 +632,10 @@ func TestWaitForRateLimitTurnWaitsOutWindowThenClaims(t *testing.T) {
 		return
 	}
 	p := v.(*provider)
-	p.recordRateLimit(20 * time.Millisecond)
+	p.recordRateLimit(testZone, 20*time.Millisecond)
 
 	start := time.Now()
-	if err := p.waitForRateLimitTurn(context.Background()); err != nil {
+	if err := p.waitForRateLimitTurn(context.Background(), testZone); err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
 	if elapsed := time.Since(start); elapsed < 15*time.Millisecond {
@@ -657,17 +661,17 @@ func TestWaitForRateLimitTurnBlocksWhenContended(t *testing.T) {
 	// Simulates another call already holding the turn, with no active
 	// window - otherwise this call would wait out the window first and
 	// never reach the contended path this test means to exercise.
-	p.rateLimit.turnSem().Acquire(context.Background(), 1)
+	p.rateLimit.region(testZone).turnSem().Acquire(context.Background(), 1)
 
 	released := make(chan struct{})
 	go func() {
 		time.Sleep(20 * time.Millisecond)
-		p.rateLimit.turnSem().Release(1)
+		p.rateLimit.region(testZone).turnSem().Release(1)
 		close(released)
 	}()
 
 	start := time.Now()
-	err = p.waitForRateLimitTurn(context.Background())
+	err = p.waitForRateLimitTurn(context.Background(), testZone)
 	<-released
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
@@ -690,14 +694,14 @@ func TestWaitForRateLimitTurnCancelledWaiterDoesNotBlockNext(t *testing.T) {
 		return
 	}
 	p := v.(*provider)
-	p.rateLimit.turnSem().Acquire(context.Background(), 1)
+	p.rateLimit.region(testZone).turnSem().Acquire(context.Background(), 1)
 
 	// First waiter queues behind the held turn, then has its ctx cancelled
 	// before the turn is ever released.
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	firstDone := make(chan error, 1)
 	go func() {
-		firstDone <- p.waitForRateLimitTurn(ctx1)
+		firstDone <- p.waitForRateLimitTurn(ctx1, testZone)
 	}()
 	time.Sleep(10 * time.Millisecond) // let the first waiter start queueing
 	cancel1()
@@ -709,10 +713,10 @@ func TestWaitForRateLimitTurnCancelledWaiterDoesNotBlockNext(t *testing.T) {
 	// claim the turn once released - not wait behind the cancelled one.
 	secondDone := make(chan error, 1)
 	go func() {
-		secondDone <- p.waitForRateLimitTurn(context.Background())
+		secondDone <- p.waitForRateLimitTurn(context.Background(), testZone)
 	}()
 	time.Sleep(10 * time.Millisecond)
-	p.rateLimit.turnSem().Release(1)
+	p.rateLimit.region(testZone).turnSem().Release(1)
 
 	select {
 	case err := <-secondDone:
@@ -741,20 +745,20 @@ func TestWaitForRateLimitTurnRewaitsWhenWindowExtendedBeforeRelease(t *testing.T
 	// Held with no active window, so the waiter below queues on the
 	// semaphore rather than waiting out a window first - otherwise it never
 	// reaches the recheck path this test means to exercise.
-	p.rateLimit.turnSem().Acquire(context.Background(), 1)
+	p.rateLimit.region(testZone).turnSem().Acquire(context.Background(), 1)
 
 	const window = 120 * time.Millisecond
 	done := make(chan error, 1)
 	go func() {
-		done <- p.waitForRateLimitTurn(context.Background())
+		done <- p.waitForRateLimitTurn(context.Background(), testZone)
 	}()
 	time.Sleep(20 * time.Millisecond) // let the waiter queue on the turn
 
 	// Mimics attemptInZone's ordering exactly: record the limit, then
 	// release the turn.
-	p.recordRateLimit(window)
+	p.recordRateLimit(testZone, window)
 	released := time.Now()
-	p.rateLimit.turnSem().Release(1)
+	p.rateLimit.region(testZone).turnSem().Release(1)
 
 	select {
 	case err := <-done:
@@ -783,13 +787,13 @@ func TestWaitForRateLimitTurnGivesUpWhenWindowOutlastsDeadline(t *testing.T) {
 		return
 	}
 	p := v.(*provider)
-	p.recordRateLimit(time.Hour)
+	p.recordRateLimit(testZone, time.Hour)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
 
 	start := time.Now()
-	err = p.waitForRateLimitTurn(ctx)
+	err = p.waitForRateLimitTurn(ctx, testZone)
 	elapsed := time.Since(start)
 
 	if err == nil {
@@ -816,7 +820,7 @@ func TestWaitForRateLimitTurnRespectsContextCancellation(t *testing.T) {
 		return
 	}
 	p := v.(*provider)
-	p.recordRateLimit(time.Hour)
+	p.recordRateLimit(testZone, time.Hour)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
@@ -825,7 +829,7 @@ func TestWaitForRateLimitTurnRespectsContextCancellation(t *testing.T) {
 	}()
 
 	start := time.Now()
-	err = p.waitForRateLimitTurn(ctx)
+	err = p.waitForRateLimitTurn(ctx, testZone)
 	elapsed := time.Since(start)
 
 	if err == nil {
@@ -855,7 +859,7 @@ func TestWaitForRateLimitTurnSerializesMultipleWaiters(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := p.waitForRateLimitTurn(context.Background()); err != nil {
+			if err := p.waitForRateLimitTurn(context.Background(), testZone); err != nil {
 				t.Errorf("unexpected error: %v", err)
 				return
 			}
@@ -865,7 +869,7 @@ func TestWaitForRateLimitTurnSerializesMultipleWaiters(t *testing.T) {
 			}
 			time.Sleep(time.Millisecond)
 			atomic.AddInt32(&holders, -1)
-			p.rateLimit.turnSem().Release(1)
+			p.rateLimit.region(testZone).turnSem().Release(1)
 		}()
 	}
 	wg.Wait()
@@ -924,14 +928,14 @@ func TestRecordRateLimitClampsWindow(t *testing.T) {
 	}
 	p := v.(*provider)
 
-	p.recordRateLimit(time.Hour)
-	if remaining, _ := p.rateLimitBackoff(); remaining > time.Minute {
+	p.recordRateLimit(testZone, time.Hour)
+	if remaining, _ := p.rateLimitBackoff(testZone); remaining > time.Minute {
 		t.Errorf("expected a huge Retry-After to be capped at 1m, got %s", remaining)
 	}
 
-	p.rateLimit.until = time.Time{}
-	p.recordRateLimit(time.Millisecond)
-	if remaining, _ := p.rateLimitBackoff(); remaining < 500*time.Millisecond {
+	p.rateLimit.region(testZone).until = time.Time{}
+	p.recordRateLimit(testZone, time.Millisecond)
+	if remaining, _ := p.rateLimitBackoff(testZone); remaining < 500*time.Millisecond {
 		t.Errorf("expected a tiny Retry-After to be raised to the 1s floor, got %s", remaining)
 	}
 }
@@ -940,10 +944,10 @@ func TestRecordRateLimitClampsWindow(t *testing.T) {
 // still has a usable turn.
 func TestZeroValueProviderRateLimitTurn(t *testing.T) {
 	p := &provider{}
-	if err := p.waitForRateLimitTurn(context.Background()); err != nil {
+	if err := p.waitForRateLimitTurn(context.Background(), testZone); err != nil {
 		t.Fatal(err)
 	}
-	p.rateLimit.turnSem().Release(1)
+	p.rateLimit.region(testZone).turnSem().Release(1)
 }
 
 // TestRecoveryKeepsArrivalsQueuedAfterWindowExpires verifies that once the
@@ -958,25 +962,25 @@ func TestRecoveryKeepsArrivalsQueuedAfterWindowExpires(t *testing.T) {
 	p := v.(*provider)
 	p.rateLimit.minWindow = time.Millisecond
 
-	if p.rateLimited() {
+	if p.rateLimited(testZone) {
 		t.Fatal("expected a healthy provider to not be rate limited")
 	}
 
-	p.recordRateLimit(time.Millisecond)
-	if err := p.waitForRateLimitTurn(context.Background()); err != nil {
+	p.recordRateLimit(testZone, time.Millisecond)
+	if err := p.waitForRateLimitTurn(context.Background(), testZone); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(10 * time.Millisecond) // the window expires; the holder is still inserting
-	if _, limited := p.rateLimitBackoff(); limited {
+	if _, limited := p.rateLimitBackoff(testZone); limited {
 		t.Fatal("expected the window to have expired")
 	}
-	if !p.rateLimited() {
+	if !p.rateLimited(testZone) {
 		t.Fatal("expected arrivals to stay on the recovery path while the recovery insert is in flight")
 	}
 
 	// A new arrival waits behind the holder.
 	claimed := make(chan error, 1)
-	go func() { claimed <- p.waitForRateLimitTurn(context.Background()) }()
+	go func() { claimed <- p.waitForRateLimitTurn(context.Background(), testZone) }()
 	select {
 	case err := <-claimed:
 		t.Fatalf("expected the arrival to queue behind the holder, got %v", err)
@@ -984,17 +988,17 @@ func TestRecoveryKeepsArrivalsQueuedAfterWindowExpires(t *testing.T) {
 	}
 
 	// The holder finishing with someone queued does not end recovery.
-	p.releaseTurn()
+	p.releaseTurn(testZone)
 	if err := <-claimed; err != nil {
 		t.Fatal(err)
 	}
-	if !p.rateLimited() {
+	if !p.rateLimited(testZone) {
 		t.Fatal("expected recovery to continue while the queued call holds the turn")
 	}
 
 	// The last holder finishing with nobody queued ends it.
-	p.releaseTurn()
-	if p.rateLimited() {
+	p.releaseTurn(testZone)
+	if p.rateLimited(testZone) {
 		t.Fatal("expected concurrent inserts to resume once the queue drained")
 	}
 }
@@ -1007,13 +1011,13 @@ func TestRecoveryContinuesWhenHolderIsRateLimitedAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := v.(*provider)
-	p.recordRateLimit(time.Millisecond)
-	if err := p.waitForRateLimitTurn(context.Background()); err != nil {
+	p.recordRateLimit(testZone, time.Millisecond)
+	if err := p.waitForRateLimitTurn(context.Background(), testZone); err != nil {
 		t.Fatal(err)
 	}
-	p.recordRateLimit(time.Hour) // the recovery insert is limited too
-	p.releaseTurn()
-	if !p.rateLimited() {
+	p.recordRateLimit(testZone, time.Hour) // the recovery insert is limited too
+	p.releaseTurn(testZone)
+	if !p.rateLimited(testZone) {
 		t.Fatal("expected to still be rate limited")
 	}
 }
@@ -1027,12 +1031,12 @@ func TestWaitForRateLimitTurnLeavesMinAttemptWhileQueued(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := v.(*provider) // minAttemptTime is 100ms
-	p.rateLimit.turnSem().Acquire(context.Background(), 1)
+	p.rateLimit.region(testZone).turnSem().Acquire(context.Background(), 1)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	err = p.waitForRateLimitTurn(ctx)
+	err = p.waitForRateLimitTurn(ctx, testZone)
 	if err == nil || !strings.Contains(err.Error(), "rate limited") {
 		t.Fatalf("expected a rate limited error, got %v", err)
 	}
@@ -1059,11 +1063,57 @@ func TestWaitForRateLimitTurnRechecksBudgetAfterAcquiring(t *testing.T) {
 	// Less than the 100ms minimum attempt remains, and the turn is free.
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	err = p.waitForRateLimitTurn(ctx)
+	err = p.waitForRateLimitTurn(ctx, testZone)
 	if err == nil || !strings.Contains(err.Error(), "rate limited") {
 		t.Fatalf("expected a rate limited error, got %v", err)
 	}
 	if p.rateLimitTurnHeld() {
 		t.Error("expected the unused turn to be released")
+	}
+}
+
+func TestRegionOf(t *testing.T) {
+	for zone, want := range map[string]string{
+		"us-central1-a":             "us-central1",
+		"us-east1-b":                "us-east1",
+		"europe-west4-c":            "europe-west4",
+		"northamerica-northeast1-a": "northamerica-northeast1",
+		"nodash":                    "nodash",
+	} {
+		if got := regionOf(zone); got != want {
+			t.Errorf("regionOf(%q) = %q, want %q", zone, got, want)
+		}
+	}
+}
+
+// TestRateLimitIsScopedToRegion verifies that a rate limit recorded for one
+// region neither pauses nor queues Create calls in another, while zones of
+// the same region share it, since the write quota is per project per region.
+func TestRateLimitIsScopedToRegion(t *testing.T) {
+	v, err := New(WithClient(http.DefaultClient))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := v.(*provider)
+	p.recordRateLimit("us-east1-b", time.Hour)
+
+	if !p.rateLimited("us-east1-b") || !p.rateLimited("us-east1-c") {
+		t.Error("expected every zone of the limited region to be rate limited")
+	}
+	if p.rateLimited("us-central1-a") {
+		t.Error("expected another region to be unaffected")
+	}
+
+	// A Create for the healthy region does not wait for a turn.
+	s := &createSearch{p: p}
+	waited, err := s.waitTurnIfLimited(context.Background(), "us-central1-a", "n1-standard-1")
+	if err != nil || waited {
+		t.Errorf("expected no wait in the healthy region, got waited=%v err=%v", waited, err)
+	}
+
+	// The turn is per region too: holding one doesn't block the other.
+	p.rateLimit.region("us-east1-b").turnSem().Acquire(context.Background(), 1)
+	if !p.rateLimit.region("us-central1-a").turnSem().TryAcquire(1) {
+		t.Error("expected the turn of another region to be free")
 	}
 }

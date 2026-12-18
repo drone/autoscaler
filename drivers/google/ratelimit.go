@@ -5,16 +5,37 @@
 package google
 
 import (
+	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/sync/semaphore"
 )
 
-// rateLimitState is the rate-limit signal shared by every concurrent Create
-// and Destroy on one provider. Both publish into it; only Create reads it to
-// pace itself.
+// rateLimitState holds the rate-limit signal shared by every concurrent
+// Create and Destroy on one provider, one regionLimit per region, since
+// Compute's write quota is per project per region. Both publish into it; only
+// Create reads it to pace itself.
 type rateLimitState struct {
+	// mu guards regions.
+	mu      sync.Mutex
+	regions map[string]*regionLimit
+
+	// minWindow and maxWindow clamp every recorded or waited Retry-After. The
+	// floor keeps a tiny Retry-After from turning the paced retry loop into a
+	// spin, and the cap keeps a huge one from stalling every Create. A zero
+	// value disables that bound.
+	minWindow time.Duration
+	maxWindow time.Duration
+
+	// maxWaitRetries bounds consecutive rate-limit hits in one Create that
+	// arrive without an intervening wait, so a zero Retry-After can't cause a
+	// tight loop.
+	maxWaitRetries int
+}
+
+// regionLimit is the rate-limit state of one region.
+type regionLimit struct {
 	// mu guards until, recovering and pending. It is separate from turn
 	// because a turn is held for a whole attempt while mu is held only
 	// briefly.
@@ -36,26 +57,38 @@ type rateLimitState struct {
 	// turnSem, which constructs it on first use.
 	turn     *semaphore.Weighted
 	turnOnce sync.Once
+}
 
-	// minWindow and maxWindow clamp every recorded or waited Retry-After. The
-	// floor keeps a tiny Retry-After from turning the paced retry loop into a
-	// spin, and the cap keeps a huge one from stalling every Create. A zero
-	// value disables that bound.
-	minWindow time.Duration
-	maxWindow time.Duration
+// regionOf returns the region of a zone: "us-central1-a" is in "us-central1".
+func regionOf(zone string) string {
+	if i := strings.LastIndex(zone, "-"); i > 0 {
+		return zone[:i]
+	}
+	return zone
+}
 
-	// maxWaitRetries bounds consecutive rate-limit hits in one Create that
-	// arrive without an intervening wait, so a zero Retry-After can't cause a
-	// tight loop.
-	maxWaitRetries int
+// region returns the state for zone's region, creating it on first use.
+func (r *rateLimitState) region(zone string) *regionLimit {
+	key := regionOf(zone)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	l, ok := r.regions[key]
+	if !ok {
+		if r.regions == nil {
+			r.regions = map[string]*regionLimit{}
+		}
+		l = &regionLimit{}
+		r.regions[key] = l
+	}
+	return l
 }
 
 // turnSem returns the turn semaphore, constructing it on first use.
-func (r *rateLimitState) turnSem() *semaphore.Weighted {
-	r.turnOnce.Do(func() {
-		r.turn = semaphore.NewWeighted(1)
+func (l *regionLimit) turnSem() *semaphore.Weighted {
+	l.turnOnce.Do(func() {
+		l.turn = semaphore.NewWeighted(1)
 	})
-	return r.turn
+	return l.turn
 }
 
 // clamp bounds a Retry-After to [minWindow, maxWindow].

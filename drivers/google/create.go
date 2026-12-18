@@ -44,49 +44,57 @@ func (e *insertUnconfirmedError) Error() string {
 // Unwrap lets errors.Is/errors.As see through to the underlying error.
 func (e *insertUnconfirmedError) Unwrap() error { return e.Err }
 
-// rateLimitBackoff reports the time left in the shared backoff window, if any.
-func (p *provider) rateLimitBackoff() (time.Duration, bool) {
-	p.rateLimit.mu.Lock()
-	defer p.rateLimit.mu.Unlock()
-	remaining := time.Until(p.rateLimit.until)
+// rateLimitBackoff reports the time left in the shared backoff window for
+// zone's region, if any.
+func (p *provider) rateLimitBackoff(zone string) (time.Duration, bool) {
+	l := p.rateLimit.region(zone)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	remaining := time.Until(l.until)
 	if remaining <= 0 {
 		return 0, false
 	}
 	return remaining, true
 }
 
-// rateLimited reports whether Create calls must queue for a turn: the window
-// is active, or it has expired but recovery is not finished (see
-// rateLimitState.recovering).
-func (p *provider) rateLimited() bool {
-	p.rateLimit.mu.Lock()
-	defer p.rateLimit.mu.Unlock()
-	return p.rateLimit.recovering || time.Now().Before(p.rateLimit.until)
+// rateLimited reports whether Create calls to zone's region must queue for a
+// turn: the window is active, or it has expired but recovery is not finished
+// (see regionLimit.recovering).
+func (p *provider) rateLimited(zone string) bool {
+	l := p.rateLimit.region(zone)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.recovering || time.Now().Before(l.until)
 }
 
-// releaseTurn gives up the turn. If nobody is queued behind it and the window
-// has expired, recovery is over and Create calls insert concurrently again.
-// The caller must record any rate limit from its insert first.
-func (p *provider) releaseTurn() {
-	p.rateLimit.mu.Lock()
-	if p.rateLimit.pending == 0 && !time.Now().Before(p.rateLimit.until) {
-		p.rateLimit.recovering = false
+// releaseTurn gives up zone's region's turn. If nobody is queued behind it and
+// the window has expired, recovery is over and Create calls to that region
+// insert concurrently again. The caller must record any rate limit from its
+// insert first.
+func (p *provider) releaseTurn(zone string) {
+	l := p.rateLimit.region(zone)
+	l.mu.Lock()
+	if l.pending == 0 && !time.Now().Before(l.until) {
+		l.recovering = false
 	}
-	p.rateLimit.mu.Unlock()
-	p.rateLimit.turnSem().Release(1)
+	l.mu.Unlock()
+	l.turnSem().Release(1)
 }
 
-// recordRateLimit starts or extends the shared backoff window, clamped to
-// [minWindow, maxWindow], and enters recovery. It never shrinks the window.
-func (p *provider) recordRateLimit(after time.Duration) {
+// recordRateLimit starts or extends the backoff window for zone's region,
+// clamped to [minWindow, maxWindow], and enters recovery. It never shrinks the
+// window. A zone's rate limit does not affect other regions: the write quota
+// is per project per region.
+func (p *provider) recordRateLimit(zone string, after time.Duration) {
 	after = p.rateLimit.clamp(after)
-	p.rateLimit.mu.Lock()
-	defer p.rateLimit.mu.Unlock()
+	l := p.rateLimit.region(zone)
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	until := time.Now().Add(after)
-	if until.After(p.rateLimit.until) {
-		p.rateLimit.until = until
+	if until.After(l.until) {
+		l.until = until
 	}
-	p.rateLimit.recovering = true
+	l.recovering = true
 }
 
 // attemptInZone makes one createInZone attempt. If this attempt holds the turn
@@ -97,7 +105,7 @@ func (p *provider) attemptInZone(ctx context.Context, opts autoscaler.InstanceCr
 	insertDone := func() {}
 	if waited {
 		var once sync.Once
-		insertDone = func() { once.Do(p.releaseTurn) }
+		insertDone = func() { once.Do(func() { p.releaseTurn(zone) }) }
 		defer insertDone()
 	}
 	// Bounds this attempt only, not the wait for a turn.
@@ -140,14 +148,15 @@ func errNoTimeForTurn(ctx context.Context, minRemaining time.Duration) error {
 // turn, queueing in order on a best-effort basis. It returns an error if ctx
 // ends or if no turn is available early enough to leave minAttemptTime. The
 // caller releases the turn with releaseTurn.
-func (p *provider) waitForRateLimitTurn(ctx context.Context) error {
-	p.rateLimit.mu.Lock()
-	p.rateLimit.pending++
-	p.rateLimit.mu.Unlock()
+func (p *provider) waitForRateLimitTurn(ctx context.Context, zone string) error {
+	l := p.rateLimit.region(zone)
+	l.mu.Lock()
+	l.pending++
+	l.mu.Unlock()
 	defer func() {
-		p.rateLimit.mu.Lock()
-		p.rateLimit.pending--
-		p.rateLimit.mu.Unlock()
+		l.mu.Lock()
+		l.pending--
+		l.mu.Unlock()
 	}()
 
 	minAttempt := p.minAttemptTime()
@@ -161,7 +170,7 @@ func (p *provider) waitForRateLimitTurn(ctx context.Context) error {
 		defer cancel()
 	}
 	for {
-		if remaining, limited := p.rateLimitBackoff(); limited {
+		if remaining, limited := p.rateLimitBackoff(zone); limited {
 			if err := waitUntilFits(ctx, remaining, minAttempt); err != nil {
 				return err
 			}
@@ -173,7 +182,7 @@ func (p *provider) waitForRateLimitTurn(ctx context.Context) error {
 
 		// Only one call attempts at a time while limited. The holder
 		// releases the turn once its insert returns (see attemptInZone).
-		if err := p.rateLimit.turnSem().Acquire(acquireCtx, 1); err != nil {
+		if err := l.turnSem().Acquire(acquireCtx, 1); err != nil {
 			if ctx.Err() == nil {
 				return errNoTimeForTurn(ctx, minAttempt)
 			}
@@ -183,11 +192,11 @@ func (p *provider) waitForRateLimitTurn(ctx context.Context) error {
 		// may have extended the window before releasing. Give the turn back
 		// in either case.
 		if err := waitUntilFits(ctx, 0, minAttempt); err != nil {
-			p.rateLimit.turnSem().Release(1)
+			l.turnSem().Release(1)
 			return errNoTimeForTurn(ctx, minAttempt)
 		}
-		if _, limited := p.rateLimitBackoff(); limited {
-			p.rateLimit.turnSem().Release(1)
+		if _, limited := p.rateLimitBackoff(zone); limited {
+			l.turnSem().Release(1)
 			continue
 		}
 		return nil
@@ -246,14 +255,14 @@ func (s *createSearch) tryZone(ctx context.Context, zone, size, diskType string)
 // waitTurnIfLimited waits for a turn if a rate limit is in effect and reports
 // whether this attempt holds it.
 func (s *createSearch) waitTurnIfLimited(ctx context.Context, zone, size string) (waited bool, err error) {
-	if !s.p.rateLimited() {
+	if !s.p.rateLimited(zone) {
 		return false, nil
 	}
 	logger.FromContext(ctx).
 		WithField("zone", zone).
 		WithField("size", size).
 		Infoln("rate limited, waiting for a turn to attempt")
-	if err := s.p.waitForRateLimitTurn(ctx); err != nil {
+	if err := s.p.waitForRateLimitTurn(ctx, zone); err != nil {
 		logger.FromContext(ctx).
 			WithField("zone", zone).
 			WithField("size", size).
@@ -412,7 +421,7 @@ func (p *provider) createInZone(ctx context.Context, opts autoscaler.InstanceCre
 	// Record before giving up the turn so the next holder sees the window.
 	var rl *retryAfterError
 	if errors.As(err, &rl) {
-		p.recordRateLimit(rl.retryAfter)
+		p.recordRateLimit(zone, rl.retryAfter)
 	}
 	insertDone()
 	if err != nil {

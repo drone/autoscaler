@@ -984,7 +984,7 @@ func TestCreateGivesUpWhenRateLimitLeavesTooLittleTime(t *testing.T) {
 	p.rateLimit.minWindow = time.Millisecond
 	// Fits the caller's deadline (550ms < 600ms) but leaves only ~50ms, less
 	// than minAttemptTime.
-	p.recordRateLimit(550 * time.Millisecond)
+	p.recordRateLimit(testZone, 550*time.Millisecond)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
 	defer cancel()
@@ -1138,7 +1138,7 @@ func TestCreateSkipsEntirelyWhenAlreadyRateLimited(t *testing.T) {
 	}
 	p := v.(*provider)
 	p.init.Do(func() {})
-	p.recordRateLimit(time.Hour)
+	p.recordRateLimit(testZone, time.Hour)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
@@ -1194,7 +1194,7 @@ func TestCreateWaitsItsTurnWhenAlreadyRateLimitedAtStart(t *testing.T) {
 	}
 	p := v.(*provider)
 	p.init.Do(func() {})
-	p.recordRateLimit(10 * time.Millisecond)
+	p.recordRateLimit(testZone, 10*time.Millisecond)
 
 	instance, err := p.Create(context.TODO(), autoscaler.InstanceCreateOpts{Name: "agent-807jVFwj"})
 	if err != nil {
@@ -1276,7 +1276,7 @@ func TestCreateReleasesTurnOnceInsertReturns(t *testing.T) {
 	p := newCreateTestProvider(t)
 	p.rateLimit.minWindow = time.Millisecond
 	// An active window makes this call wait for, and hold, the turn.
-	p.recordRateLimit(20 * time.Millisecond)
+	p.recordRateLimit(testZone, 20*time.Millisecond)
 
 	done := make(chan error, 1)
 	go func() {

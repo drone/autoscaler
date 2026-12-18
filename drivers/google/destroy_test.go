@@ -360,7 +360,7 @@ func TestDestroyPollRateLimitIsNotPublished(t *testing.T) {
 	if err := p.Destroy(context.Background(), destroyTestInstance); err == nil {
 		t.Fatalf("expected Destroy to give up rather than wait out the Retry-After")
 	}
-	if _, limited := p.rateLimitBackoff(); limited {
+	if _, limited := p.rateLimitBackoff(testZone); limited {
 		t.Errorf("expected a poll rate limit not to be published into the shared window")
 	}
 }
@@ -386,7 +386,15 @@ func TestDestroyPublishesRateLimitFromDeleteRequestIntoSharedWindow(t *testing.T
 	if err := p.Destroy(context.Background(), destroyTestInstance); !errors.As(err, &rl) {
 		t.Fatalf("expected Destroy to return an error wrapping the rate limit, got %v", err)
 	}
-	if remaining, limited := p.rateLimitBackoff(); !limited || remaining < 20*time.Second {
+	if remaining, limited := p.rateLimitBackoff(testZone); !limited || remaining < 20*time.Second {
 		t.Errorf("expected Destroy to publish the ~30s rate limit from the delete request into the shared window, got limited=%v remaining=%s", limited, remaining)
+	}
+	// The write quota is per region: another zone of the same region shares
+	// the window, another region does not.
+	if _, limited := p.rateLimitBackoff("us-central1-b"); !limited {
+		t.Errorf("expected a zone in the same region to share the window")
+	}
+	if _, limited := p.rateLimitBackoff("us-east1-b"); limited {
+		t.Errorf("expected a delete rate limit in us-central1 not to limit us-east1")
 	}
 }

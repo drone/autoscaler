@@ -40,15 +40,15 @@ Transient errors (408, 500, 502, 503, 504) are retried with a capped exponential
 
 ## Shared rate-limit coordination
 
-One provider serves every concurrent `Create` and `Destroy`, and a rate limit applies to the whole project or region, not to one call. So the provider keeps shared state, so that calls do not each rediscover the same limit:
+One provider serves every concurrent `Create` and `Destroy`, and a rate limit applies to the whole project's quota in a region, not to one call. So the provider keeps shared state, so that calls do not each rediscover the same limit:
 
-- A rate-limit response to an insert or a delete records a shared backoff window that honors the server's `Retry-After`, clamped to between 1 second and 1 minute.
+- A rate-limit response to an insert or a delete records a backoff window for that zone's region that honors the server's `Retry-After`, clamped to between 1 second and 1 minute. Compute's write quota is per project per region, so a limit in one region does not pause or queue `Create` calls in another. Zones of the same region share one window and one turn.
 - A rate limit while polling an operation is a read-quota hit. That call waits it out itself, but it does not pause other calls' inserts.
 - While a window is active, `Create` calls queue for a turn, roughly in order, and only one inserts at a time. The turn is released as soon as the insert request returns, so it is not held while the operation is polled. Queueing continues after the window expires, until the call holding the turn finishes its insert with nobody waiting behind it. Only then do inserts run concurrently again, so a call arriving just after the window expires doesn't insert beside the recovery insert.
 - A call won't wait for a turn into its deadline. If the create timeout is set and the wait would leave less than a sixth of it, the call gives up with a "rate limited" error instead of starting an attempt it can't finish.
 - A call does not start a wait that would outlast its caller's deadline (or leave too little time for the attempt that follows). It gives up with a clear "rate limited" error instead of timing out opaquely. Otherwise, waiting is bounded only by that deadline, which is the engine's one hour unless a create timeout is set per attempt.
 - A rate-limited poll is retried until the caller's deadline, waiting at least 1 second each time. Giving up earlier on an accepted insert could leave a running instance behind. Five consecutive insert rate limits that arrive without a wait in between make `Create` give up.
-- `Destroy` publishes its rate-limit hits into the window but is never paced by it.
+- `Destroy` publishes its rate-limit hits into its region's window but is never paced by it.
 
 ## Timeouts
 

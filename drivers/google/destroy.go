@@ -45,6 +45,11 @@ func (p *provider) Destroy(ctx context.Context, instance *autoscaler.Instance) e
 		return nil
 	})
 	if err != nil {
+		// Publish the rate limit so concurrent Create calls see it.
+		var rl *retryAfterError
+		if errors.As(err, &rl) {
+			p.recordRateLimit(instance.Region, rl.retryAfter)
+		}
 		return err
 	}
 

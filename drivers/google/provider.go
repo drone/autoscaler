@@ -15,6 +15,7 @@ import (
 
 	"github.com/drone/autoscaler"
 	"github.com/drone/autoscaler/drivers/internal/userdata"
+	"github.com/drone/autoscaler/logger"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"golang.org/x/time/rate"
@@ -72,6 +73,9 @@ type provider struct {
 	// server's Retry-After instead).
 	maxTransientDelay time.Duration
 
+	// rateLimit is the shared rate-limit state. See ratelimit.go.
+	rateLimit rateLimitState
+
 	service *compute.Service
 }
 
@@ -124,6 +128,8 @@ func New(opts ...Option) (autoscaler.Provider, error) {
 		p.serviceAccountEmail = "default"
 	}
 
+	p.rateLimit.init()
+
 	if p.rateLimiter == nil {
 		// If unspecified, set to the max read rate limit for the API 25/s
 		// Source: https://cloud.google.com/compute/docs/api-rate-limits
@@ -155,16 +161,26 @@ func (e *operationError) Error() string {
 }
 
 // waitOperation polls a compute operation until it is DONE, returning its
-// error (if any) only then, or until ctx ends. get performs one poll; it is
-// shared by waitZoneOperation and waitGlobalOperation, which differ only in
-// the API call they make.
-func (p *provider) waitOperation(ctx context.Context, get func() (*compute.Operation, error)) error {
+// error (if any) only then, or until ctx ends. get performs one poll; label
+// names the operation in logs. A rate limit here is a read-quota hit, so it is
+// waited out locally and not recorded in the shared insert window. Each wait
+// lasts at least minWindow, and only ctx bounds how many there are: giving up
+// early on an accepted insert could strand a running instance.
+func (p *provider) waitOperation(ctx context.Context, label string, get func() (*compute.Operation, error)) error {
 	for {
 		op, err := get()
 		if err != nil {
 			var rl *retryAfterError
 			if errors.As(err, &rl) {
-				if err := sleepOrDone(ctx, rl.retryAfter); err != nil {
+				wait := p.rateLimit.clamp(rl.retryAfter)
+				logger.FromContext(ctx).
+					WithField("operation", label).
+					WithField("wait", wait).
+					Debugln("rate limited polling the operation - waiting")
+				if err := waitUntilFits(ctx, wait, 0); err != nil {
+					return err
+				}
+				if err := sleepOrDone(ctx, wait); err != nil {
 					return err
 				}
 				continue
@@ -194,9 +210,10 @@ func (p *provider) waitOperation(ctx context.Context, get func() (*compute.Opera
 }
 
 func (p *provider) waitZoneOperation(ctx context.Context, name string, zone string) error {
-	return p.waitOperation(ctx, func() (*compute.Operation, error) {
+	label := fmt.Sprintf("zone operations.get %s", name)
+	return p.waitOperation(ctx, label, func() (*compute.Operation, error) {
 		var op *compute.Operation
-		err := doWithRetry(ctx, fmt.Sprintf("zone operations.get %s", name), p.maxTransientDelay, func() error {
+		err := doWithRetry(ctx, label, p.maxTransientDelay, func() error {
 			if err := p.rateLimiter.Wait(ctx); err != nil {
 				return err
 			}
@@ -219,9 +236,10 @@ func (p *provider) waitZoneOperation(ctx context.Context, name string, zone stri
 }
 
 func (p *provider) waitGlobalOperation(ctx context.Context, name string) error {
-	return p.waitOperation(ctx, func() (*compute.Operation, error) {
+	label := fmt.Sprintf("global operations.get %s", name)
+	return p.waitOperation(ctx, label, func() (*compute.Operation, error) {
 		var op *compute.Operation
-		err := doWithRetry(ctx, fmt.Sprintf("global operations.get %s", name), p.maxTransientDelay, func() error {
+		err := doWithRetry(ctx, label, p.maxTransientDelay, func() error {
 			if err := p.rateLimiter.Wait(ctx); err != nil {
 				return err
 			}
